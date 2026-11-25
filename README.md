@@ -11,4 +11,10 @@ Workbench is a desktop app for independent watchmakers and microbrands. It gives
 
 The Home screen shows your builds and total recorded spend. The app works offline, and your records stay on your computer. You can export a backup and restore it from inside Workbench.
 
-[MIT license](LICENSE)
+## License
+
+MIT.
+
+Copyright 2026 Applied Horology
+
+Contact: hello [at] appliedhorology.com
