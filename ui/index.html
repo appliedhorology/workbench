@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; img-src data:; base-uri 'none'; form-action 'none'">
-<title>Applied Horology Workbench</title>
+<title>Workbench</title>
 </head>
 <body>
 <aside class="sidebar">
@@ -12,11 +12,13 @@
   <button type="button" class="primary new-build" id="new-build">New build</button>
   <nav aria-label="Workspace">
     <button class="nav-item" id="home-nav" type="button">Home</button>
+    <button class="nav-item" id="parts-nav" type="button">Parts</button>
     <button class="nav-item" id="receipts-nav" type="button">Receipts</button>
     <div class="nav-label">Builds</div>
     <div id="build-list"></div>
   </nav>
   <div class="backup-actions">
+    <button type="button" class="nav-item" id="trash-nav">Trash</button>
     <button type="button" class="backup" id="backup">Export backup</button>
     <button type="button" class="backup" id="restore">Restore backup</button>
   </div>

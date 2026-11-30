@@ -47,7 +47,7 @@ fn start(app: &gtk::Application) -> Result<()> {
     let db = RefCell::new(store::open(&directory.join("builds.sqlite3"))?);
     let window = gtk::ApplicationWindow::builder()
         .application(app)
-        .title("Applied Horology Workbench")
+        .title("Workbench")
         .default_width(1130)
         .default_height(760)
         .build();

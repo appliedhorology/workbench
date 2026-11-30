@@ -37,13 +37,11 @@ button:disabled { cursor: wait; opacity: .6; }
 .backup { display: block; width: 100%; text-align: left; color: #d6cfc3; }
 .backup:hover { background: #423e37; }
 #workspace { overflow: auto; padding: 28px clamp(22px,2.3vw,42px); }
-.content { max-width: 1130px; margin: 0 auto; }
-.wide-content { max-width: none; }
+.content { min-width: 0; }
 .workspace-grid { display: grid; grid-template-columns: minmax(0,1fr) clamp(285px,26%,380px); gap: clamp(18px,2vw,32px); align-items: start; }
 .worksheet { min-width: 0; }
-.workspace-grid .section-head { min-height: 38px; }
 .page-head, .section-head, .dialog-head, .dialog-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.page-head { margin-bottom: 21px; }
+.page-head { min-height: 45px; margin-bottom: 21px; flex-wrap: wrap; }
 h1, h2, h3, p { margin: 0; }
 h1, h2 { font-weight: 650; overflow-wrap: anywhere; }
 h1 { font-size: clamp(29px,3.8vw,40px); line-height: 1.12; letter-spacing: -.038em; }
@@ -67,14 +65,14 @@ h2 { font-size: 21px; line-height: 1.2; letter-spacing: -.018em; }
 .cost-note { margin-top: 4px; font-size: 12px; color: var(--muted); }
 .total-entry .error { margin-top: 8px; }
 .quick-entry { display: grid; gap: 10px; align-items: end; }
-.quick-entry { grid-template-columns: minmax(130px, 1fr) minmax(95px, 140px) auto; margin-bottom: 14px; }
+.quick-entry { grid-template-columns: minmax(130px, 1fr) minmax(95px, 140px) auto; max-width: 760px; margin-bottom: 14px; }
 .quick-entry .error { grid-column: 1 / -1; }
 dialog details summary { cursor: pointer; color: var(--accent); font-weight: 550; list-style: none; width: fit-content; text-decoration: underline; text-underline-offset: 3px; }
 dialog details summary::-webkit-details-marker { display: none; }
 details:not([open]) .hide-options, details[open] .show-options { display: none; }
 dialog details .fields, dialog details .checkbox { margin-top: 11px; }
 .muted { color: var(--muted); }
-.section-head { margin-bottom: 12px; }
+.section-head { min-height: 38px; margin-bottom: 12px; }
 .panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; overflow: auto; margin-bottom: 25px; }
 .empty { padding: 30px 24px; color: var(--muted); }
 .home-metrics { margin: 0; background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; }
@@ -88,7 +86,7 @@ dialog details .fields, dialog details .checkbox { margin-top: 11px; }
 .build-table .amount, .parts-table .amount { width: 8.5rem; }
 .build-table tbody tr { cursor: pointer; }
 .build-table tbody tr:hover, .build-table tbody tr:focus-within { background: #f7f2e9; }
-.build-table td .build-link { margin-left: -4px; overflow-wrap: anywhere; }
+td .table-link { margin-left: -4px; overflow-wrap: anywhere; }
 table { width: 100%; border-collapse: collapse; text-align: left; font-variant-numeric: tabular-nums; }
 thead { background: #f1ebe0; color: #504b42; }
 td, th { padding: 11px 13px; vertical-align: middle; }

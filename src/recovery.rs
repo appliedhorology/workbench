@@ -173,7 +173,8 @@ mod tests {
             &mut live,
             json!({"action":"save_part","part":{
                 "build_id":build,"name":"Case","variant":"Steel","link":"https://example.com/cases",
-                "slot":"","quantity":1,"estimate":"62.30","paid":"65.19","selected":true
+            "slot":"","quantity":1,"estimate":"62.30","paid":"65.19",
+            "shipping_paid":"2.75","tax_paid":"1.17","price_adjustment":"-1.25","selected":true
             }}),
         );
         execute(
@@ -189,6 +190,9 @@ mod tests {
         );
         let original = execute(&mut live, json!({"action":"load"}));
         assert_eq!(original["shares"][0]["total"], 7233);
+        assert_eq!(original["parts"][0]["shipping_paid"], 275);
+        assert_eq!(original["parts"][0]["tax_paid"], 117);
+        assert_eq!(original["parts"][0]["price_adjustment"], -125);
         let exported = directory.path().join("exported.sqlite3");
         export(&live, &exported).unwrap();
 
@@ -250,7 +254,7 @@ mod tests {
         {
             let wrong = Connection::open(&wrong_schema).unwrap();
             wrong
-                .execute_batch("CREATE TABLE builds (name TEXT); PRAGMA user_version=4;")
+                .execute_batch("CREATE TABLE builds (name TEXT); PRAGMA user_version=8;")
                 .unwrap();
         }
         assert!(VerifiedBackup::open(&wrong_schema, directory.path()).is_err());
@@ -275,7 +279,13 @@ mod tests {
         {
             let older = Connection::open(&legacy).unwrap();
             older
-                .execute_batch("DROP TABLE listing_prices; PRAGMA user_version=3;")
+                .execute_batch(
+                    "ALTER TABLE builds DROP COLUMN deleted_at;
+                 ALTER TABLE parts DROP COLUMN price_adjustment;
+                 ALTER TABLE parts DROP COLUMN shipping_paid;
+                               ALTER TABLE parts DROP COLUMN tax_paid;
+                               DROP TABLE listing_prices; PRAGMA user_version=3;",
+                )
                 .unwrap();
         }
         VerifiedBackup::open(&legacy, directory.path())
@@ -286,7 +296,7 @@ mod tests {
         assert_eq!(
             live.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            4
+            8
         );
     }
 }

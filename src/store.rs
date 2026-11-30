@@ -16,6 +16,15 @@ pub fn open(path: &Path) -> Result<Connection> {
 }
 
 pub(crate) fn migrate(db: &mut Connection) -> Result<()> {
+    // Replacing the parts table must preserve receipt lines that reference it.
+    let enforce_keys: bool = db.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    db.pragma_update(None, "foreign_keys", false)?;
+    let result = migrate_tables(db);
+    db.pragma_update(None, "foreign_keys", enforce_keys)?;
+    result
+}
+
+fn migrate_tables(db: &mut Connection) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
     match version {
@@ -56,7 +65,7 @@ pub(crate) fn migrate(db: &mut Connection) -> Result<()> {
             ) STRICT;
             PRAGMA user_version = 1;",
         )?,
-        1..=4 => {}
+        1..=8 => {}
         _ => return Err("This database needs a newer version of Workbench.".into()),
     }
     if version < 2 {
@@ -83,6 +92,53 @@ pub(crate) fn migrate(db: &mut Connection) -> Result<()> {
             ) STRICT;
             CREATE INDEX listing_prices_lookup ON listing_prices(link,variant,id DESC);
             PRAGMA user_version = 4;",
+        )?;
+    }
+    if version < 5 {
+        tx.execute_batch(
+            "ALTER TABLE parts ADD COLUMN shipping_paid INTEGER CHECK(shipping_paid IS NULL OR (shipping_paid >= 0 AND selected));
+             ALTER TABLE parts ADD COLUMN tax_paid INTEGER CHECK(tax_paid IS NULL OR (tax_paid >= 0 AND selected));
+             PRAGMA user_version = 5;",
+        )?;
+    }
+    if version < 6 {
+        tx.execute_batch(
+            "ALTER TABLE parts ADD COLUMN price_adjustment INTEGER
+                CHECK(price_adjustment IS NULL OR (price_adjustment BETWEEN -999999999 AND 999999999 AND selected));
+             PRAGMA user_version = 6;",
+        )?;
+    }
+    if version < 7 {
+        tx.execute_batch(
+            "CREATE TABLE parts_new (
+                id INTEGER PRIMARY KEY, build_id INTEGER REFERENCES builds(id),
+                name TEXT NOT NULL, variant TEXT NOT NULL, link TEXT NOT NULL,
+                slot TEXT NOT NULL COLLATE NOCASE, quantity INTEGER NOT NULL CHECK(quantity > 0),
+                estimate INTEGER CHECK(estimate >= 0),
+                selected INTEGER NOT NULL CHECK(selected IN (0, 1)),
+                paid_direct INTEGER CHECK(paid_direct IS NULL OR (paid_direct >= 0 AND selected)),
+                shipping_paid INTEGER CHECK(shipping_paid IS NULL OR (shipping_paid >= 0 AND selected)),
+                tax_paid INTEGER CHECK(tax_paid IS NULL OR (tax_paid >= 0 AND selected)),
+                price_adjustment INTEGER CHECK(price_adjustment IS NULL OR (price_adjustment BETWEEN -999999999 AND 999999999 AND selected)),
+                CHECK(build_id IS NOT NULL OR (selected AND slot = ''))
+            ) STRICT;
+            INSERT INTO parts_new (id,build_id,name,variant,link,slot,quantity,estimate,selected,
+                                   paid_direct,shipping_paid,tax_paid,price_adjustment)
+                SELECT id,build_id,name,variant,link,slot,quantity,estimate,selected,
+                       paid_direct,shipping_paid,tax_paid,price_adjustment FROM parts;
+            DROP TABLE parts;
+            ALTER TABLE parts_new RENAME TO parts;
+            CREATE UNIQUE INDEX selected_slot ON parts(build_id, slot) WHERE selected AND slot <> '';
+            PRAGMA user_version = 7;",
+        )?;
+        if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+            return Err("The database has broken record links and could not be upgraded.".into());
+        }
+    }
+    if version < 8 {
+        tx.execute_batch(
+            "ALTER TABLE builds ADD COLUMN deleted_at TEXT;
+             PRAGMA user_version = 8;",
         )?;
     }
     tx.commit()?;
@@ -118,6 +174,19 @@ fn money(input: &str) -> Result<u64> {
 
 fn optional_money(input: &str) -> Result<Option<u64>> {
     (!input.trim().is_empty()).then(|| money(input)).transpose()
+}
+
+fn optional_adjustment(input: &str) -> Result<Option<i64>> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let (sign, amount) = match input.strip_prefix('-').or_else(|| input.strip_prefix('−')) {
+        Some(amount) => (-1, amount),
+        None => (1, input.strip_prefix('+').unwrap_or(input)),
+    };
+    let cents = money(amount).map_err(|_| "Enter a price adjustment in USD with up to two decimal places. Use a minus sign for discounts.")?;
+    Ok(Some(sign * i64::try_from(cents)?))
 }
 
 fn description(value: &str, label: &str, max: usize, required: bool) -> Result<String> {
@@ -157,6 +226,12 @@ pub enum Command {
         id: i64,
         name: String,
     },
+    DeleteBuild {
+        id: i64,
+    },
+    RestoreBuild {
+        id: i64,
+    },
     SetBuildCosts {
         id: i64,
         total: String,
@@ -165,6 +240,17 @@ pub enum Command {
     },
     SavePart {
         part: PartInput,
+    },
+    AssignPart {
+        id: i64,
+        build_id: i64,
+    },
+    SetPartCharges {
+        id: i64,
+        shipping_paid: String,
+        tax_paid: String,
+        #[serde(default)]
+        price_adjustment: String,
     },
     DeletePart {
         id: i64,
@@ -195,7 +281,7 @@ pub enum Command {
 #[derive(Deserialize)]
 pub struct PartInput {
     id: Option<i64>,
-    build_id: i64,
+    build_id: Option<i64>,
     name: String,
     variant: String,
     link: String,
@@ -204,6 +290,12 @@ pub struct PartInput {
     estimate: String,
     #[serde(default)]
     paid: String,
+    #[serde(default)]
+    shipping_paid: String,
+    #[serde(default)]
+    tax_paid: String,
+    #[serde(default)]
+    price_adjustment: String,
     selected: bool,
 }
 
@@ -255,7 +347,11 @@ pub fn execute(db: &mut Connection, command: Command) -> Result<Value> {
         Command::SaveBuild { id, name, total } => {
             let name = description(&name, "build name", 100, true)?;
             if let Some(id) = id {
-                if db.execute("UPDATE builds SET name=?1 WHERE id=?2", params![name, id])? != 1 {
+                if db.execute(
+                    "UPDATE builds SET name=?1 WHERE id=?2 AND deleted_at IS NULL",
+                    params![name, id],
+                )? != 1
+                {
                     return Err("That build could not be found.".into());
                 }
                 Ok(json!(id))
@@ -279,7 +375,7 @@ pub fn execute(db: &mut Connection, command: Command) -> Result<Value> {
                 optional_money(&shipping).map_err(|error| format!("Extra shipping. {error}"))?;
             let tax = optional_money(&tax).map_err(|error| format!("Extra tax. {error}"))?;
             if db.execute(
-                "UPDATE builds SET total_paid=?1,extra_shipping=?2,extra_tax=?3 WHERE id=?4",
+                "UPDATE builds SET total_paid=?1,extra_shipping=?2,extra_tax=?3 WHERE id=?4 AND deleted_at IS NULL",
                 params![total, shipping, tax, id],
             )? != 1
             {
@@ -288,7 +384,56 @@ pub fn execute(db: &mut Connection, command: Command) -> Result<Value> {
             Ok(Value::Null)
         }
         Command::DuplicateBuild { id, name } => duplicate_build(db, id, &name),
+        Command::DeleteBuild { id } => {
+            if db.execute(
+                "UPDATE builds SET deleted_at=datetime('now') WHERE id=?1 AND deleted_at IS NULL",
+                [id],
+            )? != 1
+            {
+                return Err("That build could not be found.".into());
+            }
+            Ok(Value::Null)
+        }
+        Command::RestoreBuild { id } => {
+            if db.execute(
+                "UPDATE builds SET deleted_at=NULL WHERE id=?1 AND deleted_at IS NOT NULL",
+                [id],
+            )? != 1
+            {
+                return Err("That build could not be found in Trash.".into());
+            }
+            Ok(Value::Null)
+        }
         Command::SavePart { part } => save_part(db, part),
+        Command::AssignPart { id, build_id } => {
+            if db.execute(
+                "UPDATE parts SET build_id=?1 WHERE id=?2 AND build_id IS NULL
+                 AND EXISTS (SELECT 1 FROM builds WHERE id=?1 AND deleted_at IS NULL)",
+                params![build_id, id],
+            )? != 1
+            {
+                return Err("The part is already assigned or the build could not be found.".into());
+            }
+            Ok(Value::Null)
+        }
+        Command::SetPartCharges {
+            id,
+            shipping_paid,
+            tax_paid,
+            price_adjustment,
+        } => {
+            let (shipping, tax) = part_charges(&shipping_paid, &tax_paid)?;
+            let adjustment = optional_adjustment(&price_adjustment)?;
+            if db.execute(
+                "UPDATE parts SET shipping_paid=?1,tax_paid=?2,price_adjustment=?3 WHERE id=?4 AND selected
+                 AND NOT EXISTS (SELECT 1 FROM builds WHERE id=parts.build_id AND deleted_at IS NOT NULL)",
+                params![shipping, tax, adjustment, id],
+            )? != 1
+            {
+                return Err("Select a part in the build before adding charges.".into());
+            }
+            Ok(Value::Null)
+        }
         Command::ListingPrices { part_id } => {
             let (link, variant) = part_listing(db, part_id)?;
             let mut query = db.prepare(
@@ -308,8 +453,9 @@ pub fn execute(db: &mut Connection, command: Command) -> Result<Value> {
             Ok(Value::Null)
         }
         Command::DeletePart { id } => {
-            if db.execute("DELETE FROM parts WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM receipt_lines WHERE part_id=?1)", [id])? != 1 {
-                return Err("Remove the part from its receipt before deleting it.".into());
+            if db.execute("DELETE FROM parts WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM receipt_lines WHERE part_id=?1)
+                           AND NOT EXISTS (SELECT 1 FROM builds WHERE id=parts.build_id AND deleted_at IS NOT NULL)", [id])? != 1 {
+                return Err("Restore the build or remove the part from its receipt before deleting the part.".into());
             }
             Ok(Value::Null)
         }
@@ -334,7 +480,7 @@ fn duplicate_build(db: &mut Connection, id: i64, name: &str) -> Result<Value> {
     let name = description(name, "build name", 100, true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.execute(
-        "INSERT INTO builds (name) SELECT ?1 FROM builds WHERE id=?2",
+        "INSERT INTO builds (name) SELECT ?1 FROM builds WHERE id=?2 AND deleted_at IS NULL",
         params![name, id],
     )? != 1
     {
@@ -362,10 +508,19 @@ fn part_listing(db: &Connection, id: i64) -> Result<(String, String)> {
     Ok((listing_url(&link)?.to_string(), variant))
 }
 
+fn part_charges(shipping: &str, tax: &str) -> Result<(Option<u64>, Option<u64>)> {
+    let shipping = optional_money(shipping).map_err(|error| format!("Part shipping. {error}"))?;
+    let tax = optional_money(tax).map_err(|error| format!("Part tax. {error}"))?;
+    Ok((shipping, tax))
+}
+
 fn save_part(db: &mut Connection, part: PartInput) -> Result<Value> {
     let name = description(&part.name, "part name", 140, true)?;
     let variant = description(&part.variant, "variant", 150, false)?;
     let slot = description(&part.slot, "option group", 60, false)?;
+    if part.build_id.is_none() && (!part.selected || !slot.is_empty()) {
+        return Err("Assign the part to a build before making it an alternative.".into());
+    }
     let link = description(&part.link, "listing link", 3000, false)?;
     if !link.is_empty() {
         listing_url(&link)?;
@@ -375,10 +530,22 @@ fn save_part(db: &mut Connection, part: PartInput) -> Result<Value> {
     }
     let estimate = optional_money(&part.estimate)?;
     let paid = optional_money(&part.paid)?;
-    if paid.is_some() && !part.selected {
-        return Err("Include a purchased part in the build or clear its paid amount.".into());
+    let (shipping, tax) = part_charges(&part.shipping_paid, &part.tax_paid)?;
+    let adjustment = optional_adjustment(&part.price_adjustment)?;
+    let has_cost = paid.is_some() || shipping.is_some() || tax.is_some() || adjustment.is_some();
+    if !part.selected && has_cost {
+        return Err("Include the part in the build or clear its recorded costs.".into());
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(build_id) = part.build_id
+        && !tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM builds WHERE id=?1 AND deleted_at IS NULL)",
+            [build_id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err("That build could not be found.".into());
+    }
     if let Some(id) = part.id {
         let locked: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM receipt_lines WHERE part_id=?1)",
@@ -396,7 +563,9 @@ fn save_part(db: &mut Connection, part: PartInput) -> Result<Value> {
         let purchased_option: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM parts p LEFT JOIN receipt_lines l ON p.id=l.part_id
                             WHERE p.build_id=?1 AND p.slot=?2 AND p.selected AND p.id<>?3
-                              AND (p.paid_direct IS NOT NULL OR l.part_id IS NOT NULL))",
+                              AND (p.paid_direct IS NOT NULL OR l.part_id IS NOT NULL
+                                   OR p.shipping_paid IS NOT NULL OR p.tax_paid IS NOT NULL
+                                   OR p.price_adjustment IS NOT NULL))",
             params![part.build_id, slot, part.id.unwrap_or(0)],
             |row| row.get(0),
         )?;
@@ -410,17 +579,34 @@ fn save_part(db: &mut Connection, part: PartInput) -> Result<Value> {
     }
     let id = if let Some(id) = part.id {
         if tx.execute(
-            "UPDATE parts SET name=?1, variant=?2, link=?3, slot=?4, quantity=?5, estimate=?6, selected=?7, paid_direct=?8
-             WHERE id=?9 AND build_id=?10",
-            params![name, variant, link, slot, part.quantity, estimate, part.selected, paid, id, part.build_id],
-        )? != 1 {
-            return Err("That part could not be found in this build.".into());
+            "UPDATE parts SET name=?1, variant=?2, link=?3, slot=?4, quantity=?5, estimate=?6,
+                              selected=?7, paid_direct=?8, shipping_paid=?9, tax_paid=?10, price_adjustment=?11
+             WHERE id=?12 AND build_id IS ?13",
+            params![
+                name,
+                variant,
+                link,
+                slot,
+                part.quantity,
+                estimate,
+                part.selected,
+                paid,
+                shipping,
+                tax,
+                adjustment,
+                id,
+                part.build_id
+            ],
+        )? != 1
+        {
+            return Err("That part could not be found in this list.".into());
         }
         id
     } else {
         tx.execute(
-            "INSERT INTO parts (build_id,name,variant,link,slot,quantity,estimate,selected,paid_direct)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO parts (build_id,name,variant,link,slot,quantity,estimate,selected,
+                                paid_direct,shipping_paid,tax_paid,price_adjustment)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![
                 part.build_id,
                 name,
@@ -430,7 +616,10 @@ fn save_part(db: &mut Connection, part: PartInput) -> Result<Value> {
                 part.quantity,
                 estimate,
                 part.selected,
-                paid
+                paid,
+                shipping,
+                tax,
+                adjustment
             ],
         )?;
         tx.last_insert_rowid()
@@ -461,14 +650,15 @@ fn receipt_costs(db: &Connection, input: &ReceiptInput) -> Result<ReceiptCosts> 
     let mut query = db.prepare(
         "SELECT b.id, b.name, l.receipt_id, p.name, COALESCE(l.paid,p.paid_direct)
          FROM parts p JOIN builds b ON p.build_id=b.id
-         LEFT JOIN receipt_lines l ON l.part_id=p.id WHERE p.id=?1 AND p.selected",
+         LEFT JOIN receipt_lines l ON l.part_id=p.id WHERE p.id=?1 AND p.selected
+           AND (b.deleted_at IS NULL OR l.receipt_id=?2)",
     )?;
     for line in &input.lines {
         if !seen.insert(line.part_id) {
             return Err("Enter each part only once on a receipt.".into());
         }
         let row = query
-            .query_row([line.part_id], |row| {
+            .query_row(params![line.part_id, input.id], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -621,17 +811,21 @@ fn snapshot(db: &Connection) -> Result<Value> {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     };
     Ok(json!({
-        "builds": read("SELECT id,name,total_paid,extra_shipping,extra_tax FROM builds ORDER BY id DESC", |r| Ok(json!({
+        "builds": read("SELECT id,name,total_paid,extra_shipping,extra_tax,deleted_at FROM builds ORDER BY id DESC", |r| Ok(json!({
             "id":r.get::<_,i64>(0)?, "name":r.get::<_,String>(1)?, "total_paid":r.get::<_,Option<u64>>(2)?,
-            "extra_shipping":r.get::<_,Option<u64>>(3)?, "extra_tax":r.get::<_,Option<u64>>(4)?
+            "extra_shipping":r.get::<_,Option<u64>>(3)?, "extra_tax":r.get::<_,Option<u64>>(4)?,
+            "deleted_at":r.get::<_,Option<String>>(5)?
         })))?,
         "parts": read("SELECT p.id,p.build_id,p.name,p.variant,p.link,p.slot,p.quantity,p.estimate,
-                              p.selected,l.receipt_id,COALESCE(l.paid,p.paid_direct) FROM parts p LEFT JOIN receipt_lines l ON p.id=l.part_id
+                              p.selected,l.receipt_id,COALESCE(l.paid,p.paid_direct),p.shipping_paid,p.tax_paid,p.price_adjustment
+                       FROM parts p LEFT JOIN receipt_lines l ON p.id=l.part_id
                        ORDER BY p.selected DESC,p.id", |r| Ok(json!({
-            "id":r.get::<_,i64>(0)?, "build_id":r.get::<_,i64>(1)?, "name":r.get::<_,String>(2)?,
+            "id":r.get::<_,i64>(0)?, "build_id":r.get::<_,Option<i64>>(1)?, "name":r.get::<_,String>(2)?,
             "variant":r.get::<_,String>(3)?, "link":r.get::<_,String>(4)?, "slot":r.get::<_,String>(5)?,
             "quantity":r.get::<_,u32>(6)?, "estimate":r.get::<_,Option<u64>>(7)?,
-            "selected":r.get::<_,bool>(8)?, "receipt_id":r.get::<_,Option<i64>>(9)?, "paid":r.get::<_,Option<u64>>(10)?
+            "selected":r.get::<_,bool>(8)?, "receipt_id":r.get::<_,Option<i64>>(9)?, "paid":r.get::<_,Option<u64>>(10)?,
+            "shipping_paid":r.get::<_,Option<u64>>(11)?, "tax_paid":r.get::<_,Option<u64>>(12)?,
+            "price_adjustment":r.get::<_,Option<i64>>(13)?
         })))?,
         "receipts": read("SELECT id,reference,charged,shipping,tax,discount,recorded_at FROM receipts ORDER BY id DESC", |r| Ok(json!({
             "id":r.get::<_,i64>(0)?, "reference":r.get::<_,String>(1)?, "charged":r.get::<_,u64>(2)?,
@@ -758,7 +952,11 @@ mod tests {
         .unwrap();
         let old_part = part(&mut db, id.as_i64().unwrap(), "Existing dial", "");
         db.execute_batch(
-            "DROP TABLE listing_prices;
+            "ALTER TABLE builds DROP COLUMN deleted_at;
+                 ALTER TABLE parts DROP COLUMN price_adjustment;
+                 ALTER TABLE parts DROP COLUMN shipping_paid;
+                 ALTER TABLE parts DROP COLUMN tax_paid;
+                 DROP TABLE listing_prices;
                  ALTER TABLE builds DROP COLUMN extra_shipping;
                  ALTER TABLE builds DROP COLUMN extra_tax;
                  ALTER TABLE builds DROP COLUMN total_paid;
@@ -777,7 +975,8 @@ mod tests {
             &mut db,
             json!({"action":"save_part","part":{
                 "build_id":id,"name":"Case","variant":"","link":"","slot":"",
-                "quantity":1,"estimate":"","paid":"50.14","selected":true
+                "quantity":1,"estimate":"","paid":"50.14","shipping_paid":"4.15","tax_paid":"2.59",
+                "price_adjustment":"-1.25","selected":true
             }}),
         )
         .unwrap();
@@ -790,6 +989,9 @@ mod tests {
         assert_eq!(before["parts"][0]["id"], old_part);
         assert_eq!(before["parts"][0]["estimate"], 5000);
         assert_eq!(before["parts"][1]["paid"], 5014);
+        assert_eq!(before["parts"][1]["shipping_paid"], 415);
+        assert_eq!(before["parts"][1]["tax_paid"], 259);
+        assert_eq!(before["parts"][1]["price_adjustment"], -125);
         assert!(before["parts"][1]["receipt_id"].is_null());
 
         let missing = run(
@@ -812,6 +1014,9 @@ mod tests {
         assert_eq!(after["builds"][0]["total_paid"], 7640);
         assert_eq!(after["builds"][0]["extra_shipping"], 725);
         assert_eq!(after["parts"][1]["receipt_id"], transaction);
+        assert_eq!(after["parts"][1]["shipping_paid"], 415);
+        assert_eq!(after["parts"][1]["tax_paid"], 259);
+        assert_eq!(after["parts"][1]["price_adjustment"], -125);
         assert_eq!(after["receipts"][0]["charged"], 5514);
         assert_eq!(after["shares"][0]["total"], 5514);
         let standalone: Option<i64> = db
@@ -823,10 +1028,30 @@ mod tests {
             .unwrap();
         assert_eq!(standalone, None);
 
+        assert!(
+            run(
+                &mut db,
+                json!({"action":"set_part_charges","id":new_part,
+            "shipping_paid":"6.00","tax_paid":"2.999","price_adjustment":"+0.83"})
+            )
+            .is_err()
+        );
+        assert_eq!(snapshot(&db).unwrap(), after);
+        run(
+            &mut db,
+            json!({"action":"set_part_charges","id":new_part,
+            "shipping_paid":"6.00","tax_paid":"","price_adjustment":"+0.83"}),
+        )
+        .unwrap();
+        assert_eq!(snapshot(&db).unwrap()["receipts"], after["receipts"]);
+
         run(&mut db, json!({"action":"delete_receipt","id":transaction})).unwrap();
         let unlinked = snapshot(&db).unwrap();
         assert!(unlinked["parts"][1]["receipt_id"].is_null());
         assert_eq!(unlinked["parts"][1]["paid"], 5014);
+        assert_eq!(unlinked["parts"][1]["shipping_paid"], 600);
+        assert!(unlinked["parts"][1]["tax_paid"].is_null());
+        assert_eq!(unlinked["parts"][1]["price_adjustment"], 83);
         assert_eq!(unlinked["shares"], json!([]));
 
         run(
@@ -846,7 +1071,11 @@ mod tests {
         )
         .unwrap();
         db.execute_batch(
-            "DROP TABLE listing_prices;
+            "ALTER TABLE builds DROP COLUMN deleted_at;
+                 ALTER TABLE parts DROP COLUMN price_adjustment;
+                 ALTER TABLE parts DROP COLUMN shipping_paid;
+                 ALTER TABLE parts DROP COLUMN tax_paid;
+                 DROP TABLE listing_prices;
                  ALTER TABLE builds DROP COLUMN extra_shipping;
              ALTER TABLE builds DROP COLUMN extra_tax;
              PRAGMA user_version = 2;",
@@ -871,7 +1100,8 @@ mod tests {
         run(&mut db, json!({"action":"set_build_costs","id":original,"total":"145.22","shipping":"4.50","tax":"5.00"})).unwrap();
         let chosen = run(&mut db, json!({"action":"save_part","part":{
             "build_id":original,"name":"Case","variant":"Brushed","link":"https://example.com/case",
-            "slot":"Case","quantity":2,"estimate":"52.10","paid":"51.27","selected":true
+            "slot":"Case","quantity":2,"estimate":"52.10","paid":"51.27",
+            "shipping_paid":"3.19","tax_paid":"1.87","price_adjustment":"-1.25","selected":true
         }})).unwrap();
         let alternative = run(&mut db, json!({"action":"save_part","part":{
             "build_id":original,"name":"Case","variant":"Polished","link":"https://example.com/case",
@@ -924,11 +1154,11 @@ mod tests {
         assert_eq!(parts[0]["quantity"], 2);
         assert_eq!(parts[0]["selected"], true);
         assert_eq!(parts[1]["selected"], false);
-        assert!(
-            parts
-                .iter()
-                .all(|p| p["paid"].is_null() && p["receipt_id"].is_null())
-        );
+        assert!(parts.iter().all(|p| p["paid"].is_null()
+            && p["receipt_id"].is_null()
+            && p["shipping_paid"].is_null()
+            && p["tax_paid"].is_null()
+            && p["price_adjustment"].is_null()));
         assert_eq!(
             run(
                 &mut db,
@@ -940,7 +1170,90 @@ mod tests {
     }
 
     #[test]
+    fn unassigned_part_keeps_its_costs_when_assigned() {
+        let mut db = open(Path::new(":memory:")).unwrap();
+        let build = run(&mut db, json!({"action":"save_build","name":"Field watch"})).unwrap();
+        let mut details = json!({
+            "build_id":null,"name":"Spare case","variant":"Brushed","link":"https://example.com/case",
+            "slot":"","quantity":1,"estimate":"55.00","paid":"49.95",
+            "shipping_paid":"2.75","tax_paid":"1.17","price_adjustment":"-1.25","selected":true
+        });
+        let part_id = run(&mut db, json!({"action":"save_part","part":details})).unwrap();
+        details["id"] = part_id.clone();
+        details["name"] = json!("38 mm case");
+        run(&mut db, json!({"action":"save_part","part":details})).unwrap();
+        let original = snapshot(&db).unwrap()["parts"][0].clone();
+        assert!(original["build_id"].is_null());
+        assert_eq!(original["name"], "38 mm case");
+        assert!(
+            run(
+                &mut db,
+                json!({"action":"assign_part","id":part_id,"build_id":999})
+            )
+            .is_err()
+        );
+        assert_eq!(snapshot(&db).unwrap()["parts"][0], original);
+
+        run(
+            &mut db,
+            json!({"action":"assign_part","id":part_id,"build_id":build}),
+        )
+        .unwrap();
+        let mut expected = original;
+        expected["build_id"] = build.clone();
+        assert_eq!(snapshot(&db).unwrap()["parts"][0], expected);
+        assert!(
+            run(
+                &mut db,
+                json!({"action":"assign_part","id":part_id,"build_id":build})
+            )
+            .is_err()
+        );
+        assert_eq!(snapshot(&db).unwrap()["parts"][0], expected);
+    }
+
+    #[test]
+    fn trash_preserves_shared_receipts_and_restores_the_build() {
+        let mut db = open(Path::new(":memory:")).unwrap();
+        let first = run(&mut db, json!({"action":"save_build","name":"Field"})).unwrap();
+        let second = run(&mut db, json!({"action":"save_build","name":"GMT"})).unwrap();
+        let case = part(&mut db, first.as_i64().unwrap(), "Case", "");
+        let dial = part(&mut db, second.as_i64().unwrap(), "Dial", "");
+        let other = part(&mut db, first.as_i64().unwrap(), "Hands", "");
+        let mut draft = json!({"reference":"Shared","shipping":"5.01",
+            "lines":[{"part_id":case,"paid":"65.00"},{"part_id":dial,"paid":"35.00"}]});
+        let receipt = run(&mut db, json!({"action":"save_receipt","receipt":draft})).unwrap();
+        let original = snapshot(&db).unwrap();
+
+        run(&mut db, json!({"action":"delete_build","id":first})).unwrap();
+        let deleted = snapshot(&db).unwrap();
+        assert_eq!(deleted["builds"][0], original["builds"][0]);
+        assert!(deleted["builds"][1]["deleted_at"].is_string());
+        for table in ["parts", "receipts", "shares"] {
+            assert_eq!(deleted[table], original[table]);
+        }
+        assert!(
+            run(
+                &mut db,
+                json!({"action":"save_receipt","receipt":{
+                    "reference":"New","lines":[{"part_id":other,"paid":"19.00"}]
+                }})
+            )
+            .is_err()
+        );
+        draft["id"] = receipt;
+        run(&mut db, json!({"action":"save_receipt","receipt":draft})).unwrap();
+        run(&mut db, json!({"action":"restore_build","id":first})).unwrap();
+        assert_eq!(snapshot(&db).unwrap(), original);
+    }
+
+    #[test]
     fn money_requires_exact_decimal_input() {
+        assert_eq!(optional_adjustment("-1.25").unwrap(), Some(-125));
+        assert_eq!(optional_adjustment("−.02").unwrap(), Some(-2));
+        assert_eq!(optional_adjustment("+2.01").unwrap(), Some(201));
+        assert_eq!(optional_adjustment("").unwrap(), None);
+        assert!(optional_adjustment("-1.251").is_err());
         assert_eq!(money(".5").unwrap(), 50);
         assert_eq!(money("0.01").unwrap(), 1);
         assert_eq!(money("9999999.99").unwrap(), MAX_CENTS);

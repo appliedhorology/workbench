@@ -38,10 +38,19 @@ const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
 const sum = (rows, get) => rows.reduce((total, row) => total + BigInt(get(row)), 0n);
 const money = (value) => {
   if (value == null) return "—";
-  const cents = BigInt(value);
-  return "$" + (cents / 100n).toLocaleString("en-US") + "." + (cents % 100n).toString().padStart(2, "0");
+  const amount = BigInt(value);
+  const cents = amount < 0n ? -amount : amount;
+  return (amount < 0n ? "−$" : "$") + (cents / 100n).toLocaleString("en-US") + "." + (cents % 100n).toString().padStart(2, "0");
 };
-const decimal = (value) => value == null ? "" : (BigInt(value) / 100n).toString() + "." + (BigInt(value) % 100n).toString().padStart(2, "0");
+const decimal = (value) => {
+  if (value == null) return "";
+  const amount = BigInt(value);
+  const cents = amount < 0n ? -amount : amount;
+  return (amount < 0n ? "-" : "") + (cents / 100n).toString() + "." + (cents % 100n).toString().padStart(2, "0");
+};
+const partAmounts = (part) => [part.paid, part.shipping_paid, part.tax_paid, part.price_adjustment];
+const workspaceRoutes = ["home", "parts", "receipts", "trash"];
+const activeBuilds = () => snapshot.builds.filter((build) => build.deleted_at == null);
 
 function announce(message) {
   const notice = $("#notice");
@@ -53,7 +62,7 @@ function announce(message) {
 
 async function refresh(next = page) {
   snapshot = await invoke("load");
-  page = next === "receipts" || snapshot.builds.some((build) => build.id === next)
+  page = workspaceRoutes.includes(next) || activeBuilds().some((build) => build.id === next)
     ? next : "home";
   render();
 }
@@ -66,29 +75,35 @@ function navigate(next) {
 }
 
 function render() {
-  $("#build-list").innerHTML = snapshot.builds.map((build) =>
+  $("#build-list").innerHTML = activeBuilds().map((build) =>
     '<button class="nav-item" type="button" data-build="' + build.id + '"' +
       (page === build.id ? ' aria-current="page"' : "") + '>' + esc(build.name) + '</button>'
   ).join("");
-  for (const route of ["home", "receipts"]) {
+  for (const route of workspaceRoutes) {
     const button = $("#" + route + "-nav");
     if (page === route) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   }
   if (page === "home") workspace.innerHTML = homePage();
+  else if (page === "parts") workspace.innerHTML = partsPage();
   else if (page === "receipts") workspace.innerHTML = receiptPage();
+  else if (page === "trash") workspace.innerHTML = trashPage();
   else workspace.innerHTML = buildPage();
 }
 
 function buildCosts(build, parts, shares) {
-  const paid = parts.filter((part) => part.selected && part.paid != null);
-  const partsPaid = sum(paid, (part) => part.paid);
-  const shipping = BigInt(build.extra_shipping ?? 0) + sum(shares, (share) => share.shipping);
-  const tax = BigInt(build.extra_tax ?? 0) + sum(shares, (share) => share.tax);
+  const selected = parts.filter((part) => part.selected);
+  const partsPaid = sum(selected, (part) => part.paid ?? 0);
+  const shipping = BigInt(build.extra_shipping ?? 0) + sum(shares, (share) => share.shipping)
+    + sum(selected, (part) => part.shipping_paid ?? 0);
+  const tax = BigInt(build.extra_tax ?? 0) + sum(shares, (share) => share.tax)
+    + sum(selected, (part) => part.tax_paid ?? 0);
   const discounts = sum(shares, (share) => share.discount);
-  const itemized = paid.length || build.extra_shipping != null || build.extra_tax != null
-    ? partsPaid + shipping + tax - discounts : null;
-  return { partsPaid, shipping, tax, discounts, itemized, total: build.total_paid ?? itemized };
+  const priceAdjustments = sum(selected, (part) => part.price_adjustment ?? 0);
+  const hasPartCost = selected.some((part) => partAmounts(part).some((amount) => amount != null));
+  const itemized = hasPartCost || build.extra_shipping != null || build.extra_tax != null
+    ? partsPaid + shipping + tax + priceAdjustments - discounts : null;
+  return { partsPaid, shipping, tax, discounts, priceAdjustments, itemized, total: build.total_paid ?? itemized };
 }
 
 function groupByBuild(rows) {
@@ -100,21 +115,26 @@ function groupByBuild(rows) {
   return groups;
 }
 
+function pageHeader(title, controls = "") {
+  return '<header class="page-head"><h1 tabindex="-1">' + esc(title) + '</h1>' +
+    (controls ? '<div class="action-group">' + controls + '</div>' : '') + '</header>';
+}
+
 function homePage() {
   const partsByBuild = groupByBuild(snapshot.parts);
   const sharesByBuild = groupByBuild(snapshot.shares);
-  const builds = snapshot.builds.map((build) => {
+  const builds = activeBuilds().map((build) => {
     const parts = partsByBuild.get(build.id) ?? [];
     const costs = buildCosts(build, parts, sharesByBuild.get(build.id) ?? []);
     return { ...build, partCount: parts.filter((part) => part.selected).length, total: costs.total };
   });
   const recorded = builds.filter((build) => build.total != null);
   const rows = builds.map((build) =>
-    '<tr data-action="open-build" data-id="' + build.id + '"><td><button type="button" class="text-button part-name build-link">' +
+    '<tr data-action="open-build" data-id="' + build.id + '"><td><button type="button" class="text-button part-name table-link">' +
     esc(build.name) + '</button></td><td class="amount">' + build.partCount +
     '</td><td class="amount">' + money(build.total) + '</td></tr>'
   ).join("");
-  return '<div class="content wide-content"><header class="page-head"><h1 tabindex="-1">Home</h1></header>' +
+  return '<div class="content">' + pageHeader("Home") +
     '<div class="workspace-grid home-grid"><section class="worksheet" aria-labelledby="home-builds">' +
     '<div class="section-head"><h2 id="home-builds">Builds</h2>' +
       (rows ? '<div class="build-search"><input type="search" data-build-search aria-label="Find a build" placeholder="Find a build…"></div>' : '') + '</div>' +
@@ -131,29 +151,61 @@ function homePage() {
     '</div></div>';
 }
 
-function buildPage() {
-  const build = snapshot.builds.find((item) => item.id === page);
-  if (!build) return homePage();
-  const parts = snapshot.parts.filter((part) => part.build_id === build.id);
-  const selected = parts.filter((part) => part.selected);
-  const shares = snapshot.shares.filter((share) => share.build_id === build.id);
-  const { partsPaid, shipping, tax, discounts, itemized, total } = buildCosts(build, parts, shares);
-  const unpriced = selected.filter((part) => part.estimate == null && part.paid == null).length;
-  const estimate = selected.some((part) => part.estimate != null) ? money(sum(selected, (part) => part.estimate ?? 0)) : "—";
-  const partRows = parts.map((part) => {
+function partQuickEntry() {
+  return '<form class="quick-entry" data-form="part">' +
+    field("name", "Part name", "", 'required maxlength=140 placeholder="e.g. 38 mm case"') +
+    field("paid", "Paid (USD)", "", 'inputmode=decimal placeholder="Optional"') +
+    '<button class="primary">Add part</button><p class="error" role="alert" hidden></p></form>';
+}
+
+function partsTable(parts, emptyMessage = "No parts added.") {
+  const canAssign = activeBuilds().length > 0;
+  const rows = parts.map((part) => {
     const detail = [part.variant, part.quantity === 1 ? "" : "Qty " + part.quantity,
       !part.selected ? "Alternative" : "", part.slot].filter(Boolean).map(esc).join(" · ");
-    const actions = part.receipt_id != null
-      ? '<button class="text-button" data-action="receipt" data-id="' + part.receipt_id + '">Receipt</button>'
+    let actions = part.receipt_id != null
+      ? '<button class="text-button" data-action="receipt" data-id="' + part.receipt_id + '">Receipt</button>' +
+        ' <button class="text-button" data-action="part-charges" data-id="' + part.id + '">Charges</button>'
       : '<button class="text-button" data-action="edit-part" data-id="' + part.id + '">Edit</button>';
+    if (part.build_id == null && canAssign) {
+      actions += ' <button class="text-button" data-action="assign-part" data-id="' + part.id + '">Assign to build</button>';
+    }
+    const paidAmounts = partAmounts(part).filter((amount) => amount != null);
+    const partTotal = paidAmounts.length ? sum(paidAmounts, (amount) => amount) : null;
     return '<tr><td><span class="part-name">' + esc(part.name) + '</span>' +
       (detail ? '<span class="part-detail">' + detail + '</span>' : '') +
       (part.link ? '<div class="listing-actions"><button class="text-button listing" data-action="listing" data-id="' + part.id + '">Open listing</button>' +
         '<button class="text-button listing" data-action="listing-prices" data-id="' + part.id + '">Price history</button></div>' : '') +
       '</td><td class="amount">' + money(part.estimate) +
-      '</td><td class="amount">' + money(part.paid) +
+      '</td><td class="amount">' + money(partTotal) +
       '</td><td class="row-controls">' + actions + '</td></tr>';
   }).join("");
+  return '<div class="panel">' + (rows
+    ? '<table class="parts-table" aria-labelledby="parts-heading"><thead><tr><th scope="col">Part</th>' +
+      '<th scope="col" class="amount">Estimate</th><th scope="col" class="amount">Total paid</th>' +
+      '<th scope="col" aria-label="Actions"></th></tr></thead><tbody>' + rows + '</tbody></table>'
+    : '<p class="empty">' + esc(emptyMessage) + '</p>') + '</div>';
+}
+
+function partsPage() {
+  const parts = snapshot.parts.filter((part) => part.build_id == null);
+  const { total } = buildCosts({}, parts, []);
+  return '<div class="content">' + pageHeader("Parts") +
+    '<div class="section-head"><div><h2 id="parts-heading">Parts without a build</h2>' +
+    (total == null ? '' : '<p class="muted">Recorded spend <strong>' + money(total) + '</strong></p>') +
+    '</div><button class="text-button" data-action="add-part">Add with details</button></div>' +
+    partQuickEntry() + partsTable(parts, "Add parts you bought separately or are saving for a future build.") + '</div>';
+}
+
+function buildPage() {
+  const build = activeBuilds().find((item) => item.id === page);
+  if (!build) return homePage();
+  const parts = snapshot.parts.filter((part) => part.build_id === build.id);
+  const selected = parts.filter((part) => part.selected);
+  const shares = snapshot.shares.filter((share) => share.build_id === build.id);
+  const { partsPaid, shipping, tax, discounts, priceAdjustments, itemized, total } = buildCosts(build, parts, shares);
+  const unpriced = selected.filter((part) => part.estimate == null && part.paid == null).length;
+  const estimate = selected.some((part) => part.estimate != null) ? money(sum(selected, (part) => part.estimate ?? 0)) : "—";
   const costs = '<aside class="build-costs" aria-labelledby="build-cost-heading">' +
     '<div class="section-head"><h2 id="build-cost-heading">Build cost</h2></div>' +
     '<div class="summary"><div class="metric"><strong>' +
@@ -161,6 +213,7 @@ function buildPage() {
         ? '<dl class="cost-breakdown"><div><dt>Parts</dt><dd>' + money(partsPaid) +
           '</dd></div><div><dt>Shipping</dt><dd>' + money(shipping) +
           '</dd></div><div><dt>Tax</dt><dd>' + money(tax) + '</dd></div>' +
+          (priceAdjustments ? '<div><dt>Part adjustments</dt><dd>' + money(priceAdjustments) + '</dd></div>' : '') +
           (discounts ? '<div><dt>Discounts</dt><dd>−' + money(discounts) + '</dd></div>' : '') +
           (build.total_paid != null ? '<div class="breakdown-total"><dt>Itemized subtotal</dt><dd>' + money(itemized) + '</dd></div>' : '') +
           '</dl>' : '') + '</div>' +
@@ -168,41 +221,49 @@ function buildPage() {
       '<div class="cost-fields">' +
       field("shipping", "Extra shipping", decimal(build.extra_shipping), 'inputmode=decimal placeholder="0.00"') +
       field("tax", "Extra tax", decimal(build.extra_tax), 'inputmode=decimal placeholder="0.00"') +
-      '</div><p class="cost-note">Enter charges you paid outside a saved receipt.</p>' +
+      '</div><p class="cost-note">Add charges for the whole build that you haven’t entered on a part or receipt.</p>' +
       '<div class="cost-fields cost-submit">' +
       field("total", "All-in total (USD)", decimal(build.total_paid), 'inputmode=decimal placeholder="Optional"') +
       '<button class="primary">Save costs</button></div>' +
       '<p class="cost-note">Leave blank to use the itemized amount.</p><p class="error" role="alert" hidden></p></form></div></aside>';
-  return '<div class="content wide-content"><header class="page-head"><h1 tabindex="-1">' + esc(build.name) +
-    '</h1><div class="action-group"><button class="secondary" data-action="rename">Rename</button>' +
-    '<button class="secondary" data-action="duplicate-build">Duplicate as plan</button></div></header>' +
+  return '<div class="content">' + pageHeader(build.name,
+    '<button class="secondary" data-action="rename">Rename</button>' +
+    '<button class="secondary" data-action="duplicate-build">Duplicate as plan</button>' +
+    '<button class="secondary danger" data-action="delete-build">Delete build</button>') +
     '<div class="workspace-grid"><section class="worksheet" aria-labelledby="parts-heading">' +
     '<div class="section-head"><div><h2 id="parts-heading">Parts</h2>' + (estimate !== "—"
       ? '<p class="muted">Estimated parts ' + estimate + (unpriced ? ' · ' + unpriced + ' unpriced' : '') + '</p>' : '') +
     '</div><button class="text-button" data-action="add-part">Add with details</button></div>' +
-    '<form class="quick-entry" data-form="part">' +
-      field("name", "Part name", "", 'required maxlength=140 placeholder="e.g. 38 mm case"') +
-      field("paid", "Paid (USD)", "", 'inputmode=decimal placeholder="Optional"') +
-      '<button class="primary">Add part</button><p class="error" role="alert" hidden></p></form>' +
-    '<div class="panel">' + (partRows ? '<table class="parts-table" aria-labelledby="parts-heading"><thead><tr><th scope="col">Part</th><th scope="col" class="amount">Estimate</th><th scope="col" class="amount">Paid</th><th scope="col" aria-label="Actions"></th></tr></thead><tbody>' +
-      partRows + '</tbody></table>' : '<p class="empty">No parts added.</p>') +
-    '</div></section>' + costs + '</div></div>';
+    partQuickEntry() + partsTable(parts) + '</section>' + costs + '</div></div>';
 }
 
 function receiptPage() {
+  const ids = new Set(activeBuilds().map((build) => build.id));
   const rows = snapshot.receipts.map((receipt) => {
     const builds = snapshot.shares.filter((share) => share.receipt_id === receipt.id)
       .map((share) => snapshot.builds.find((build) => build.id === share.build_id)?.name).join(", ");
-    return '<tr><td><button class="text-button part-name" data-action="receipt" data-id="' + receipt.id + '">' +
+    return '<tr><td><button class="text-button part-name table-link" data-action="receipt" data-id="' + receipt.id + '">' +
       esc(receipt.reference) + '</button></td><td>' + esc(builds) + '</td><td>' + esc(receipt.date.slice(0, 10)) +
       '</td><td class="amount">' + money(receipt.charged) + '</td></tr>';
   }).join("");
-  return '<div class="content"><header class="page-head"><h1 tabindex="-1">Receipts</h1>' +
-    (snapshot.parts.some((part) => part.selected && part.receipt_id == null)
-      ? '<button class="primary" data-action="new-receipt">Record receipt</button>' : '') + '</header>' +
-    '<div class="panel">' + (rows ? '<table aria-label="Receipts"><thead><tr><th>Receipt</th><th>Builds</th><th>Recorded</th><th class="amount">Total</th></tr></thead><tbody>' +
+  const canRecord = snapshot.parts.some((part) => ids.has(part.build_id) && part.selected && part.receipt_id == null);
+  return '<div class="content">' + pageHeader("Receipts", canRecord
+      ? '<button class="primary" data-action="new-receipt">Record receipt</button>' : '') +
+    '<div class="panel">' + (rows ? '<table aria-label="Receipts"><thead><tr><th scope="col">Receipt</th><th scope="col">Builds</th><th scope="col">Recorded</th><th scope="col" class="amount">Total</th></tr></thead><tbody>' +
       rows + '</tbody></table>' : '<p class="empty">Recorded supplier receipts will appear here. Add a selected part to a build to get started.</p>') +
     '</div></div>';
+}
+
+function trashPage() {
+  const rows = snapshot.builds.filter((build) => build.deleted_at != null).map((build) =>
+    '<tr><td class="part-name">' + esc(build.name) + '</td><td>' + esc(build.deleted_at.slice(0, 10)) +
+    '</td><td class="row-controls"><button class="text-button" data-action="restore-build" data-id="' + build.id +
+    '">Restore</button></td></tr>'
+  ).join("");
+  return '<div class="content">' + pageHeader("Trash") + '<div class="panel">' + (rows
+    ? '<table aria-label="Deleted builds"><thead><tr><th scope="col">Name</th><th scope="col">Deleted</th>' +
+      '<th scope="col" aria-label="Actions"></th></tr></thead><tbody>' + rows + '</tbody></table>'
+    : '<p class="empty">No deleted builds.</p>') + '</div></div>';
 }
 
 function field(name, label, value = "", attrs = "") {
@@ -319,28 +380,55 @@ function listingPriceEditor(part) {
   };
 }
 
+function partChargeFields(part) {
+  return '<div class="fields">' +
+    field("shipping_paid", "Part shipping (USD)", decimal(part?.shipping_paid), 'inputmode=decimal placeholder="Optional"') +
+    field("tax_paid", "Part tax (USD)", decimal(part?.tax_paid), 'inputmode=decimal placeholder="Optional"') +
+    '</div><div>' +
+    field("price_adjustment", "Price adjustment (USD)", decimal(part?.price_adjustment), 'placeholder="e.g. -1.25" aria-describedby="part-adjustment-note"') +
+    '<p class="cost-note" id="part-adjustment-note">Use a negative amount for discounts like coins.</p></div>';
+}
+
+function partChargesEditor(part) {
+  const form = openEditor("Part charges", '<p><strong>' + esc(part.name) + '</strong></p>' +
+    partChargeFields(part) + '<p class="muted">Add charges for this part that aren’t included on its saved receipt.</p>',
+    actions("Save charges"));
+  form.elements.shipping_paid.focus();
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    task(form, async () => {
+      await invoke("set_part_charges", { id: part.id, ...Object.fromEntries(new FormData(form)) });
+      await refresh();
+      editor.close();
+      announce("Part charges saved");
+    });
+  };
+}
+
 function partEditor(part) {
+  const buildId = typeof page === "number" ? page : null;
+  const quantity = field("quantity", "Quantity", part?.quantity ?? 1, 'inputmode=numeric pattern="[0-9]{1,3}" maxlength=3 required');
+  const options = buildId == null ? quantity : '<details' +
+    (part && (part.slot || part.quantity !== 1 || !part.selected) ? ' open' : '') +
+    '><summary><span class="show-options">Show quantity and alternatives</span><span class="hide-options">Hide quantity and alternatives</span></summary><div class="fields">' +
+    quantity + field("slot", "Option group", part?.slot, 'maxlength=60 placeholder="Optional"') +
+    '</div><label class="checkbox"><input name="selected" type="checkbox" ' +
+    ((part?.selected ?? true) ? "checked" : "") + '> Include in build</label></details>';
   const form = openEditor(part ? "Edit part" : "Add a part",
     field("name", "Part name", part?.name, 'required maxlength=140 autofocus placeholder="e.g. 38 mm field case"') +
     '<div class="fields">' +
-    field("paid", "Paid (USD)", decimal(part?.paid), 'inputmode=decimal placeholder="Total for this quantity"') +
+    field("paid", "Part price (USD)", decimal(part?.paid), 'inputmode=decimal placeholder="Before shipping and tax"') +
     field("estimate", "Estimate (USD)", decimal(part?.estimate), 'inputmode=decimal placeholder="Optional"') +
-    '</div>' + field("link", "Listing link", part?.link, 'maxlength=3000 placeholder="https://…"') +
-    field("variant", "Variant", part?.variant, 'maxlength=150') +
-    '<details' + (part && (part.slot || part.quantity !== 1 || !part.selected) ? ' open' : '') +
-    '><summary><span class="show-options">Show quantity and alternatives</span><span class="hide-options">Hide quantity and alternatives</span></summary><div class="fields">' +
-    field("quantity", "Quantity", part?.quantity ?? 1, 'inputmode=numeric pattern="[0-9]{1,3}" maxlength=3 required') +
-    field("slot", "Option group", part?.slot, 'maxlength=60 placeholder="Optional"') +
-    '</div><label class="checkbox"><input name="selected" type="checkbox" ' +
-    ((part?.selected ?? true) ? "checked" : "") + '> Include in build</label></details>',
+    '</div>' + partChargeFields(part) + field("link", "Listing link", part?.link, 'maxlength=3000 placeholder="https://…"') +
+    field("variant", "Variant", part?.variant, 'maxlength=150') + options,
     actions("Save part", part ? '<button class="danger" type="button" data-delete>Remove part</button>' : ''));
   form.onsubmit = (event) => {
     event.preventDefault();
     task(form, async () => {
       const data = Object.fromEntries(new FormData(form));
       await invoke("save_part", { part: {
-        ...data, id: part?.id ?? null, build_id: page,
-        quantity: Number(data.quantity), selected: form.elements.selected.checked,
+        ...data, id: part?.id ?? null, build_id: buildId, slot: data.slot ?? "",
+        quantity: Number(data.quantity), selected: form.elements.selected?.checked ?? true,
       } });
       await refresh();
       editor.close();
@@ -348,8 +436,9 @@ function partEditor(part) {
     });
   };
   if (part) $("[data-delete]", form).onclick = async () => {
-    const removed = part.paid != null ? part.name + " and its recorded cost" : part.name;
-    if (!await confirmRemoval("Remove part?", removed + " will be removed from this build.", "Remove part")) return;
+    const hasCost = partAmounts(part).some((amount) => amount != null);
+    const removed = hasCost ? part.name + " and its recorded cost" : part.name;
+    if (!await confirmRemoval("Remove part?", removed + " will be removed.", "Remove part")) return;
     task(form, async () => {
       await invoke("delete_part", { id: part.id });
       await refresh();
@@ -359,9 +448,29 @@ function partEditor(part) {
   };
 }
 
+function assignPartEditor(part) {
+  const builds = activeBuilds().map((build) => '<option value="' + build.id + '">' + esc(build.name) + '</option>').join("");
+  const form = openEditor("Assign to build", '<p><strong>' + esc(part.name) + '</strong></p>' +
+    '<label>Build<select name="build_id" required autofocus><option value="">Choose a build</option>' + builds + '</select></label>',
+    actions("Assign part"));
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    task(form, async () => {
+      const buildId = Number(form.elements.build_id.value);
+      await invoke("assign_part", { id: part.id, build_id: buildId });
+      const build = snapshot.builds.find((item) => item.id === buildId);
+      await refresh();
+      editor.close();
+      announce("Part assigned to " + build.name);
+    });
+  };
+}
+
 function receiptEditor(receipt) {
-  const eligible = snapshot.parts.filter((part) => part.selected &&
-    (part.receipt_id == null || part.receipt_id === receipt?.id));
+  const ids = new Set(activeBuilds().map((build) => build.id));
+  const eligible = snapshot.parts.filter((part) => part.selected && (
+    (receipt && part.receipt_id === receipt.id) || (ids.has(part.build_id) && part.receipt_id == null)
+  ));
   const byBuild = new Map();
   for (const part of eligible) {
     if (!byBuild.has(part.build_id)) byBuild.set(part.build_id, []);
@@ -391,7 +500,7 @@ function receiptEditor(receipt) {
     field("tax", "Tax", decimal(receipt?.tax || null), 'inputmode=decimal placeholder="0.00"') +
     field("discount", "Discount", decimal(receipt?.discount || null), 'inputmode=decimal placeholder="0.00"') +
     field("charged", "Check against charged amount", "", 'inputmode=decimal placeholder="Optional"') + '</div>' +
-    '<p class="muted receipt-note">Enter order charges here if they aren’t recorded on the builds already.</p>' +
+    '<p class="muted receipt-note">Enter order charges here if they aren’t already recorded on a build or part.</p>' +
     '<button type="button" class="text-button" data-review>Review split</button><div class="split"></div></details>',
     actions("Save receipt", '<div class="receipt-footer"><output data-order-total aria-live="polite">Receipt total —</output>' +
       (receipt ? '<button class="danger" type="button" data-delete>Remove receipt</button>' : '') + '</div>'), true);
@@ -508,6 +617,8 @@ function receiptEditor(receipt) {
 
 $("#new-build").onclick = () => buildEditor();
 $("#home-nav").onclick = () => navigate("home");
+$("#parts-nav").onclick = () => navigate("parts");
+$("#trash-nav").onclick = () => navigate("trash");
 $("#build-list").onclick = (event) => {
   const button = event.target.closest("[data-build]");
   if (button) navigate(Number(button.dataset.build));
@@ -545,7 +656,8 @@ workspace.onsubmit = (event) => {
   const type = form.dataset.form;
   if (!type) return;
   event.preventDefault();
-  const buildId = page;
+  const route = page;
+  const buildId = typeof route === "number" ? route : null;
   const values = Object.fromEntries(new FormData(form));
 
   task(form, async () => {
@@ -560,9 +672,10 @@ workspace.onsubmit = (event) => {
 
     // Refresh both amounts from stored data and retain anything typed in the other form.
     const other = type === "costs" ? "part" : "costs";
-    const draft = page === buildId ? new FormData($('[data-form="' + other + '"]', workspace)) : null;
+    const otherForm = page === route ? $('[data-form="' + other + '"]', workspace) : null;
+    const draft = otherForm ? new FormData(otherForm) : null;
     await refresh();
-    if (page === buildId) {
+    if (page === route) {
       if (draft) {
         const otherForm = $('[data-form="' + other + '"]', workspace);
         for (const [name, value] of draft) otherForm.elements[name].value = value;
@@ -584,6 +697,22 @@ workspace.oninput = (event) => {
   $("[data-no-builds]", workspace).hidden = found;
 };
 
+async function changeBuildDeletion(button, build, deleting) {
+  button.disabled = true;
+  try {
+    if (deleting && !await confirmRemoval("Delete build?",
+      build.name + " will move to Trash. You can restore it later.", "Delete build")) return;
+    await invoke(deleting ? "delete_build" : "restore_build", { id: build.id });
+    await refresh();
+    $("h1", workspace)?.focus();
+    announce(deleting ? "Build moved to Trash" : "Build restored");
+  } catch (error) {
+    announce(error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 workspace.onclick = (event) => {
   const target = event.target.closest("[data-action]");
   if (!target) return;
@@ -592,8 +721,12 @@ workspace.onclick = (event) => {
     case "open-build": navigate(id); break;
     case "rename": buildEditor(snapshot.builds.find((build) => build.id === page)); break;
     case "duplicate-build": duplicateBuildEditor(snapshot.builds.find((build) => build.id === page)); break;
+    case "delete-build": changeBuildDeletion(target, activeBuilds().find((build) => build.id === page), true); break;
+    case "restore-build": changeBuildDeletion(target, snapshot.builds.find((build) => build.id === id), false); break;
     case "add-part": partEditor(); break;
     case "edit-part": partEditor(snapshot.parts.find((part) => part.id === id)); break;
+    case "assign-part": assignPartEditor(snapshot.parts.find((part) => part.id === id)); break;
+    case "part-charges": partChargesEditor(snapshot.parts.find((part) => part.id === id)); break;
     case "listing": invoke("open_link", { link: snapshot.parts.find((part) => part.id === id).link }).catch((error) => announce(error.message)); break;
     case "listing-prices": listingPriceEditor(snapshot.parts.find((part) => part.id === id)); break;
     case "new-receipt": receiptEditor(); break;

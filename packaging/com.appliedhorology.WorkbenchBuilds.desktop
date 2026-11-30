@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Applied Horology Workbench
+Name=Workbench
 Comment=Plan watch builds and track their costs
 Exec=ah-workbench
 Icon=com.appliedhorology.WorkbenchBuilds
