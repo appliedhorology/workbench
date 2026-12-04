@@ -119,28 +119,45 @@ fn schema(db: &Connection) -> Result<Vec<(String, String, String)>> {
 
 fn verify_receipts(db: &Connection) -> Result<()> {
     let invalid: bool = db.query_row(
-        "WITH line_totals AS (
-            SELECT l.receipt_id, p.build_id, SUM(l.paid) AS parts
-            FROM receipt_lines l JOIN parts p ON p.id=l.part_id GROUP BY l.receipt_id,p.build_id
+        "WITH all_lines AS (
+            SELECT l.receipt_id, COALESCE(p.build_id,0) AS build_id, l.paid, 0 AS trashed,
+                   l.inventory_shipping, l.inventory_tax, l.inventory_discount
+            FROM receipt_lines l JOIN parts p ON p.id=l.part_id
+            UNION ALL SELECT receipt_id, build_id, paid, 1, inventory_shipping,inventory_tax,inventory_discount
+            FROM trash_receipt_lines
+         ), all_shares AS (
+            SELECT receipt_id,build_id,shipping,tax,discount,total,0 AS trashed FROM receipt_shares
+            UNION ALL SELECT receipt_id,build_id,shipping,tax,discount,total,1 FROM trash_receipt_shares
+         ), line_totals AS (
+            SELECT receipt_id, build_id, trashed, SUM(paid) AS parts,
+                   SUM(inventory_shipping) AS shipping, SUM(inventory_tax) AS tax,
+                   SUM(inventory_discount) AS discount
+            FROM all_lines GROUP BY receipt_id,build_id,trashed
          ), shares AS (
-            SELECT receipt_id, SUM(shipping) AS shipping, SUM(tax) AS tax,
+            SELECT receipt_id, trashed, SUM(shipping) AS shipping, SUM(tax) AS tax,
                    SUM(discount) AS discount, SUM(total) AS total
-            FROM receipt_shares GROUP BY receipt_id
+            FROM all_shares GROUP BY receipt_id,trashed
          )
          SELECT EXISTS (
             SELECT 1 FROM receipts r LEFT JOIN shares s ON s.receipt_id=r.id
             WHERE s.receipt_id IS NULL OR s.shipping<>r.shipping OR s.tax<>r.tax
                OR s.discount<>r.discount OR s.total<>r.charged
+               OR s.trashed<>(r.deleted_at IS NOT NULL)
          ) OR EXISTS (
-            SELECT 1 FROM line_totals l LEFT JOIN receipt_shares s
-              ON s.receipt_id=l.receipt_id AND s.build_id=l.build_id WHERE s.receipt_id IS NULL
+            SELECT 1 FROM line_totals l LEFT JOIN all_shares s
+              ON s.receipt_id=l.receipt_id AND s.build_id=l.build_id AND s.trashed=l.trashed
+            WHERE s.receipt_id IS NULL
          ) OR EXISTS (
-            SELECT 1 FROM receipt_shares s LEFT JOIN line_totals l
-              ON s.receipt_id=l.receipt_id AND s.build_id=l.build_id
+            SELECT 1 FROM all_shares s LEFT JOIN line_totals l
+              ON s.receipt_id=l.receipt_id AND s.build_id=l.build_id AND s.trashed=l.trashed
             WHERE l.receipt_id IS NULL OR l.parts+s.shipping+s.tax-s.discount<>s.total
+               OR l.shipping>s.shipping OR l.tax>s.tax OR l.discount>s.discount
+               OR (s.build_id=0 AND (l.shipping<>s.shipping OR l.tax<>s.tax OR l.discount<>s.discount))
+         ) OR EXISTS (
+            SELECT 1 FROM all_lines WHERE paid+inventory_shipping+inventory_tax<inventory_discount
          ) OR EXISTS (
             SELECT 1 FROM receipt_lines l JOIN parts p ON p.id=l.part_id
-            WHERE NOT p.selected OR p.paid_direct IS NOT NULL
+            WHERE NOT p.selected OR p.paid_direct IS NOT NULL OR p.deleted_at IS NOT NULL
          )",
         [],
         |row| row.get(0),
@@ -278,9 +295,11 @@ mod tests {
         export(&live, &legacy).unwrap();
         {
             let older = Connection::open(&legacy).unwrap();
+            store::remove_part_and_receipt_trash_schema(&older).unwrap();
             older
                 .execute_batch(
-                    "ALTER TABLE builds DROP COLUMN deleted_at;
+                    "ALTER TABLE builds DROP COLUMN purged;
+                 ALTER TABLE builds DROP COLUMN deleted_at;
                  ALTER TABLE parts DROP COLUMN price_adjustment;
                  ALTER TABLE parts DROP COLUMN shipping_paid;
                                ALTER TABLE parts DROP COLUMN tax_paid;
@@ -296,7 +315,7 @@ mod tests {
         assert_eq!(
             live.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            8
+            11
         );
     }
 }

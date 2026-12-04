@@ -1,15 +1,54 @@
-# Workbench
+# Applied Horology Workbench
 
-Workbench is a desktop app for independent watchmakers and microbrands. It gives each watch build one place for its parts list, supplier links, and costs, from the first case you’re considering to the finished watch.
+Workbench is a desktop app for independent watchmakers and microbrands. Plan
+your builds, save parts and supplier listings, and see what each watch cost.
+Your records stay on your computer.
 
-## What you can do
+## Install on Debian 13
 
-- **Plan a watch.** Save the parts you’re considering, including links, variants, and estimated prices.
-- **See what it cost.** Enter a total for the whole build or record individual part prices, shipping, and tax. When an order spans several builds, Workbench can split the charges using the part prices you’ve already entered.
-- **Track listing prices.** Log what a case, movement, or other part costs today and see what you recorded last time.
-- **Reuse a build.** Duplicate its parts list and estimates as a fresh plan for your next commission or small run.
+Download the `applied-horology-workbench_1.0.0_amd64.deb` installer for 64-bit
+Intel and AMD computers. Open the file with your software installer, choose
+**Install**, then open **Workbench** from your applications
+menu.
 
-The Home screen shows your builds and total recorded spend. The app works offline, and your records stay on your computer. You can export a backup and restore it from inside Workbench.
+## Get started
+
+1. Choose **New build** and give the watch a name. If you already know the
+   all-in cost, enter it here.
+2. Add parts by name and what you paid. Use **Add with details** to save a
+   supplier link, estimate, or variant.
+3. Save spare parts in **Inventory**. Use **Record receipt** to pick parts from
+   Inventory, a build, or both. Workbench reuses saved prices and splits the
+   order charges. An inventory part carries its share of those charges when
+   you assign it to a build.
+
+Use **Duplicate as plan** to reuse a build’s parts and estimates for another
+watch. Use **Price history** on a linked part to log the unit price you see for
+that listing and variant. Workbench records costs in US dollars.
+
+Deleted builds, parts, and receipts stay in **Trash** for seven days. The
+**Auto-deletes** column shows the deadline in your local time. Deleting a
+receipt removes its order adjustments and leaves the prices paid for each part
+on its build. To restore the receipt, restore its parts and builds first.
+
+## Back up your records
+
+Choose **Export backup** and save the file somewhere you can find it again.
+Use **Restore backup** to open a saved copy. Workbench checks the backup first
+and saves your previous records as a recovery copy before restoring.
+
+<details>
+<summary>Developer setup</summary>
+
+On Debian 13, install Rust, `pkg-config`, `libgtk-3-dev`,
+`libsqlite3-dev`. Run
+`cargo build --release --locked` to build the app and
+`cargo test --locked` to run the tests.
+
+To build the Debian package, install `dpkg-dev` and run
+`packaging/build-deb.sh`. The installer is written to `target/packages/`.
+
+</details>
 
 ## License
 
