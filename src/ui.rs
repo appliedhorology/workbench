@@ -710,7 +710,7 @@ impl Workbench {
             table.row(vec![
                 reference.upcast(),
                 names.upcast(),
-                label(date(&receipt.date)).upcast(),
+                label(&date(&receipt.date)).upcast(),
                 right_label(&money(Some(receipt.charged))).upcast(),
             ]);
         }
@@ -851,6 +851,7 @@ impl Workbench {
             message,
         );
         dialog.run();
+        dialog.hide();
         dialog.close();
     }
 
@@ -898,8 +899,12 @@ fn build_shares(state: &Snapshot, id: i64) -> Vec<ReceiptShare> {
         .collect()
 }
 
-fn date(value: &str) -> &str {
-    value.get(..10).unwrap_or(value)
+// Stored times are UTC.
+fn date(value: &str) -> String {
+    glib::DateTime::from_iso8601(&format!("{}Z", value.replace(' ', "T")), None)
+        .and_then(|time| time.to_local())
+        .and_then(|time| time.format("%Y-%m-%d"))
+        .map_or_else(|_| value.into(), |date| date.to_string())
 }
 
 fn columns(

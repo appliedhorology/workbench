@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod models;
 mod recovery;
 mod store;
@@ -120,6 +122,7 @@ fn restore(
     dialog.add_button("Restore backup", gtk::ResponseType::Accept);
     dialog.set_default_response(gtk::ResponseType::Cancel);
     let response = dialog.run();
+    dialog.hide();
     dialog.close();
     if response != gtk::ResponseType::Accept {
         return Ok(None);

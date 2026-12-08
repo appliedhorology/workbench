@@ -18,6 +18,14 @@ fn copy_database(source: &Connection, destination: &mut Connection) -> Result<()
     }
 }
 
+fn sync_directory(directory: &Path) -> Result<()> {
+    // Windows cannot open a folder as a file.
+    if cfg!(unix) {
+        File::open(directory)?.sync_all()?;
+    }
+    Ok(())
+}
+
 fn snapshot_file(db: &Connection, directory: &Path, prefix: &str) -> Result<NamedTempFile> {
     let file = Builder::new()
         .prefix(prefix)
@@ -34,7 +42,7 @@ pub fn export(db: &Connection, destination: &Path) -> Result<()> {
     let parent = destination.parent().ok_or("Choose a backup folder.")?;
     let staged = snapshot_file(db, parent, ".workbench-export-")?;
     staged.persist(destination)?;
-    File::open(parent)?.sync_all()?;
+    sync_directory(parent)?;
     Ok(())
 }
 
@@ -85,8 +93,8 @@ impl VerifiedBackup {
         fs::create_dir_all(&recovery_directory)?;
         let (_, recovery_path) =
             snapshot_file(live, &recovery_directory, "before-restore-")?.keep()?;
-        File::open(&recovery_directory)?.sync_all()?;
-        File::open(data_directory)?.sync_all()?;
+        sync_directory(&recovery_directory)?;
+        sync_directory(data_directory)?;
         // SQLite commits the destination backup only when the complete copy succeeds.
         copy_database(&self.staged, live).map_err(|error| {
             format!(
