@@ -908,7 +908,7 @@ fn columns(
     overview: &gtk::Box,
     action: Option<&gtk::Button>,
 ) -> gtk::Box {
-    let layout = vertical(22);
+    let layout = horizontal(22);
     let side = vertical(10);
     side.set_width_request(235);
     let header = horizontal(4);
@@ -920,16 +920,6 @@ fn columns(
     side.add(&frame(overview, 15));
     layout.pack_start(sheet, true, true, 0);
     layout.pack_end(&side, false, false, 0);
-    layout.connect_size_allocate(|layout, allocation| {
-        let orientation = if allocation.width() >= 740 {
-            Orientation::Horizontal
-        } else {
-            Orientation::Vertical
-        };
-        if layout.orientation() != orientation {
-            layout.set_orientation(orientation);
-        }
-    });
     layout
 }
 
