@@ -57,7 +57,7 @@ cargo run --release --locked
 - Debian: install `libgtk-3-dev` and `libsqlite3-dev`. Package with
   `packaging/build-deb.sh` (needs `dpkg-dev`).
 - Windows: use an MSYS2 UCRT64 shell. Package with
-  `packaging/build-windows.sh` (needs Inno Setup 6).
+  `packaging/build-windows.sh` (needs Inno Setup).
 
 To release, push a version tag such as `1.0`. GitHub Actions builds both
 installers and attaches them to a draft release.

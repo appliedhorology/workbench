@@ -32,5 +32,5 @@ for package in $(pacman -Qqo $dlls | sort -u); do
 done
 cp LICENSE "$root/licenses/Workbench.txt"
 
-iscc=${ISCC:-"/c/Program Files (x86)/Inno Setup 6/ISCC.exe"}
+iscc=${ISCC:-$(ls "/c/Program Files"*/"Inno Setup "*/ISCC.exe | tail -n 1)}
 MSYS2_ARG_CONV_EXCL='/D' "$iscc" "/DVersion=$version" "$(cygpath -w packaging/windows.iss)"
