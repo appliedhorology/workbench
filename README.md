@@ -1,59 +1,67 @@
 # Applied Horology Workbench
 
-Workbench is a desktop app for independent watchmakers and microbrands. Plan
-your builds, save parts and supplier listings, and see what each watch cost.
-Your records stay on your computer.
+A desktop app for independent watchmakers and microbrands. Plan builds, save
+parts and supplier listings, and see what each watch cost. Your records stay on
+your computer.
 
-## Install on Debian 13
+## Install
 
-Download the `applied-horology-workbench_1.0.0_amd64.deb` installer for 64-bit
-Intel and AMD computers. Open the file with your software installer, choose
-**Install**, then open **Workbench** from your applications
-menu.
+Download the installer from the
+[latest release](https://github.com/appliedhorology/workbench/releases/latest).
+
+**Windows (64-bit):** run `Workbench-<version>-setup.exe`. The installer is not
+code signed yet, so Windows may warn you. Choose **More info**, then
+**Run anyway**.
+
+**Debian 13 (64-bit Intel or AMD):** open the `.deb` file with your software
+installer, or run this in the folder you downloaded it to:
+
+```sh
+sudo apt install ./applied-horology-workbench_*_amd64.deb
+```
+
+macOS is not available yet.
 
 ## Get started
 
-1. Choose **New build** and give the watch a name. If you already know the
-   all-in cost, enter it here.
-2. Add parts by name and what you paid. Use **Add with details** to save a
-   supplier link, estimate, or variant.
-3. Save spare parts in **Inventory**. Use **Record receipt** to pick parts from
-   Inventory, a build, or both. Workbench reuses saved prices and splits the
-   order charges. An inventory part carries its share of those charges when
-   you assign it to a build.
+1. Choose **New build** and name the watch. If you already know the all-in cost,
+   enter it here.
+2. Add parts by name and what you paid. **Add with details** also saves a
+   supplier link, estimate or variant.
+3. Keep spare parts in **Inventory**. **Record receipt** picks parts from
+   Inventory, a build or both, and splits the order charges between them. An
+   inventory part keeps its share when you assign it to a build.
 
-Use **Duplicate as plan** to reuse a build’s parts and estimates for another
-watch. Use **Price history** on a linked part to log the unit price you see for
-that listing and variant. Workbench records costs in US dollars.
+**Duplicate as plan** reuses a build's parts and estimates. **Price history**
+logs the unit price of a linked listing. Costs are in US dollars.
 
-Deleted builds, parts, and receipts stay in **Trash** for seven days. The
-**Auto-deletes** column shows the deadline in your local time. Deleting a
-receipt removes its order adjustments and leaves the prices paid for each part
-on its build. To restore the receipt, restore its parts and builds first.
+Deleted builds, parts and receipts stay in **Trash** for seven days. Deleting a
+receipt removes its order charges and keeps the price paid for each part. To
+restore a receipt, restore its parts and builds first.
 
-## Back up your records
+## Backups
 
-Choose **Export backup** and save the file somewhere you can find it again.
-Use **Restore backup** to open a saved copy. Workbench checks the backup first
-and saves your previous records as a recovery copy before restoring.
+**Export backup** saves a copy of your records. **Restore backup** checks a
+saved copy, keeps a recovery copy of your current records, then loads it.
+Backups work across Windows and Linux.
 
-<details>
-<summary>Developer setup</summary>
+## Build from source
 
-On Debian 13, install Rust, `pkg-config`, `libgtk-3-dev`,
-`libsqlite3-dev`. Run
-`cargo build --release --locked` to build the app and
-`cargo test --locked` to run the tests.
+You need Rust 1.88 or newer, GTK 3, SQLite and `pkg-config`.
 
-To build the Debian package, install `dpkg-dev` and run
-`packaging/build-deb.sh`. The installer is written to `target/packages/`.
+```sh
+cargo test --locked
+cargo run --release --locked
+```
 
-</details>
+- Debian: install `libgtk-3-dev` and `libsqlite3-dev`. Package with
+  `packaging/build-deb.sh` (needs `dpkg-dev`).
+- Windows: use an MSYS2 UCRT64 shell. Package with
+  `packaging/build-windows.sh` (needs Inno Setup 6).
+
+To release, push a version tag such as `1.0`. GitHub Actions builds both
+installers and attaches them to a draft release.
 
 ## License
 
-MIT.
-
-Copyright 2026 Applied Horology
-
-Contact: hello [at] appliedhorology.com
+[MIT](LICENSE). Contact: hello [at] appliedhorology.com

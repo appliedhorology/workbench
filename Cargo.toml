@@ -2,8 +2,11 @@
 name = "workbench-costing"
 version = "1.0.0"
 edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/appliedhorology/workbench"
 publish = false
-description = "Receipt reconciliation and shared build costing for Applied Horology Workbench"
+description = "Plan watch builds and track their costs"
 
 [[bin]]
 name = "ah-workbench"
