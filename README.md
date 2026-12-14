@@ -6,6 +6,12 @@ your computer.
 
 ## Install
 
+[Workbench for Windows (.exe)](https://appliedhorology.com/downloads/Workbench-1.0.0-setup.exe)
+
+[Workbench for Linux (.AppImage)](https://appliedhorology.com/downloads/Workbench-1.0.0-x86_64.AppImage)
+
+Or
+
 Download the installer from the
 [latest release](https://github.com/appliedhorology/workbench/releases/latest).
 
