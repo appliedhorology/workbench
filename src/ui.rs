@@ -1,12 +1,14 @@
 mod appearance;
 mod forms;
 mod receipts;
+mod updates;
 
 use crate::{
     Result, backup,
     models::{Build, INVENTORY_GROUP_ID, Part, ReceiptShare, Snapshot, TrashKind, cost, money},
     restore,
     store::{self, Command, PartInput},
+    update,
 };
 use gtk::{Align, Orientation, PolicyType, ResponseType, gio, glib, pango, prelude::*};
 use rusqlite::Connection;
@@ -28,6 +30,8 @@ enum Page {
 
 struct Workbench {
     window: glib::WeakRef<gtk::ApplicationWindow>,
+    overlay: gtk::Overlay,
+    shell: gtk::Box,
     directory: PathBuf,
     db: RefCell<Connection>,
     snapshot: RefCell<Snapshot>,
@@ -38,6 +42,11 @@ struct Workbench {
     content: gtk::Box,
     viewport: gtk::ScrolledWindow,
     status: gtk::Label,
+    banner: gtk::Box,
+}
+
+pub fn chrome(window: &impl IsA<gtk::Window>) {
+    appearance::chrome(window, false);
 }
 
 pub fn mount(
@@ -46,13 +55,13 @@ pub fn mount(
     db: Connection,
     snapshot: Snapshot,
     theme_path: PathBuf,
+    online: bool,
 ) {
+    appearance::install_styles();
+    appearance::chrome(window, true);
     let root = horizontal(0);
     appearance::backdrop(&root);
     let sidebar_surface = vertical(0);
-    sidebar_surface.set_margin_start(12);
-    sidebar_surface.set_margin_top(12);
-    sidebar_surface.set_margin_bottom(12);
     appearance::surface(&sidebar_surface, appearance::Surface::Sidebar);
     let sidebar = vertical(10);
     sidebar.set_width_request(185);
@@ -64,7 +73,6 @@ pub fn mount(
     brand.pack_start(&appearance::dial(), false, false, 0);
     let brand_text = vertical(1);
     brand_text.add(&heading("Workbench", 18));
-    brand_text.add(&muted("Applied Horology"));
     brand.pack_start(&brand_text, true, true, 0);
     sidebar.add(&brand);
     let navigation = vertical(3);
@@ -85,11 +93,21 @@ pub fn mount(
     status.set_margin_start(24);
     status.set_margin_end(24);
     status.set_margin_bottom(8);
+    let banner = horizontal(12);
+    banner.set_margin_start(24);
+    banner.set_margin_end(24);
+    banner.set_margin_top(10);
+    banner.set_no_show_all(true);
+    appearance::surface(&banner, appearance::Surface::Panel);
+    right.pack_start(&banner, false, false, 0);
     right.pack_start(&viewport, true, true, 0);
     right.pack_end(&status, false, false, 0);
 
+    let overlay = gtk::Overlay::new();
     let ui = Rc::new(Workbench {
         window: window.downgrade(),
+        overlay: overlay.clone(),
+        shell: root.clone(),
         directory,
         db: RefCell::new(db),
         snapshot: RefCell::new(snapshot),
@@ -100,6 +118,7 @@ pub fn mount(
         content,
         viewport,
         status,
+        banner,
     });
     sidebar.add(&ui.primary("New build", |ui| ui.build_editor(None, false)));
     sidebar.add(&ui.navigation);
@@ -122,12 +141,17 @@ pub fn mount(
     theme.set_margin_top(6);
     theme.set_margin_start(8);
     utilities.add(&theme);
+    let updates = gtk::CheckButton::with_label("Check for updates");
+    updates.set_margin_start(8);
+    utilities.add(&updates);
     sidebar.pack_end(&utilities, false, false, 0);
 
     root.pack_start(&sidebar_surface, false, false, 0);
     root.pack_start(&right, true, true, 0);
-    window.add(&root);
+    overlay.add(&root);
+    window.add(&overlay);
     let settings = window.settings().expect("Workbench has a GTK screen");
+    let theme_path_for_updates = theme_path.with_file_name("updates");
     let saved_theme = appearance::saved_light_mode(&theme_path);
     if let Some(light) = saved_theme {
         appearance::apply_light_mode(&settings, light);
@@ -146,7 +170,28 @@ pub fn mount(
             Err(error) => status.set_text(&format!("Could not save your theme: {error}")),
         }
     });
+    let updates_path = theme_path_for_updates.clone();
+    updates.set_active(update::enabled(&updates_path));
+    let status = ui.status.clone();
+    let weak_ui = Rc::downgrade(&ui);
+    updates.connect_toggled(move |toggle| {
+        let on = toggle.is_active();
+        match update::save_enabled(&updates_path, on) {
+            Ok(()) => status.set_text(""),
+            Err(error) => status.set_text(&format!("Could not save this setting: {error}")),
+        }
+        if let Some(ui) = weak_ui.upgrade() {
+            if on && online {
+                ui.check_for_updates();
+            } else {
+                ui.banner.hide();
+            }
+        }
+    });
     ui.render();
+    if online && update::enabled(&theme_path_for_updates) {
+        ui.check_for_updates();
+    }
     let weak_ui = Rc::downgrade(&ui);
     glib::timeout_add_seconds_local(60, move || {
         let Some(ui) = weak_ui.upgrade() else {
@@ -431,18 +476,21 @@ impl Workbench {
         let actions = gtk::MenuButton::new();
         actions.set_label("Build actions");
         let menu = gtk::Popover::new(Some(&actions));
-        let choices = vertical(3);
-        margins(&choices, 6);
+        let choices = vertical(1);
+        margins(&choices, 5);
         for (name, duplicate) in [("Rename", false), ("Duplicate as plan", true)] {
             let build = build.clone();
             let weak_menu = menu.downgrade();
-            choices.add(&self.text_button(name, move |ui| {
+            let item = self.text_button(name, move |ui| {
                 if let Some(menu) = weak_menu.upgrade() {
                     menu.popdown();
                 }
                 ui.build_editor(Some(&build), duplicate);
-            }));
+            });
+            align_button_label(&item);
+            choices.add(&item);
         }
+        choices.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let id = build.id;
         let name = build.name.clone();
         let weak_menu = menu.downgrade();
@@ -462,9 +510,11 @@ impl Workbench {
                 );
             }
         });
-        delete.style_context().add_class("destructive-action");
+        appearance::destructive_text(&delete);
+        align_button_label(&delete);
         choices.add(&delete);
         choices.show_all();
+        menu.set_can_focus(false);
         menu.add(&choices);
         actions.set_popover(Some(&menu));
         title.pack_end(&actions, false, false, 0);
@@ -825,7 +875,19 @@ impl Workbench {
     }
 
     fn restore_backup(self: &Rc<Self>) {
-        let result = restore(&mut self.db.borrow_mut(), &self.directory, &self.window());
+        let confirm = || {
+            self.confirm(
+                "Restore this verified backup?",
+                "This will replace your current Workbench records. Workbench will save a recovery copy first.",
+                "Restore backup",
+            )
+        };
+        let result = restore(
+            &mut self.db.borrow_mut(),
+            &self.directory,
+            &self.window(),
+            &confirm,
+        );
         match result {
             Ok(Some(path)) => {
                 self.update(Page::Home, "Backup restored");
@@ -843,16 +905,20 @@ impl Workbench {
     }
 
     fn message(&self, kind: gtk::MessageType, message: &str) {
-        let dialog = gtk::MessageDialog::new(
-            Some(&self.window()),
-            gtk::DialogFlags::MODAL,
-            kind,
-            gtk::ButtonsType::Close,
-            message,
-        );
-        dialog.run();
-        dialog.hide();
-        dialog.close();
+        let title = if kind == gtk::MessageType::Error {
+            "Something went wrong"
+        } else {
+            "Workbench"
+        };
+        let sheet = forms::Sheet::new(self, title, 420);
+        let text = label(message);
+        text.set_line_wrap(true);
+        text.set_selectable(true);
+        sheet.body.add(&text);
+        let close = sheet.button("Close", ResponseType::Close, 1);
+        sheet.open_on(Some(&close));
+        sheet.wait();
+        sheet.close();
     }
 
     fn error(&self, message: &str) {
@@ -860,23 +926,15 @@ impl Workbench {
     }
 
     fn confirm(&self, title: &str, detail: &str, action: &str) -> bool {
-        let dialog = gtk::MessageDialog::new(
-            Some(&self.window()),
-            gtk::DialogFlags::MODAL,
-            gtk::MessageType::Question,
-            gtk::ButtonsType::None,
-            title,
-        );
-        gtk::prelude::MessageDialogExt::set_secondary_text(&dialog, Some(detail));
-        dialog.add_button("Cancel", ResponseType::Cancel);
-        dialog
-            .add_button(action, ResponseType::Accept)
-            .style_context()
-            .add_class("destructive-action");
-        dialog.set_default_response(ResponseType::Cancel);
-        let accepted = dialog.run() == ResponseType::Accept;
-        dialog.hide();
-        dialog.close();
+        let sheet = forms::Sheet::new(self, title, 440);
+        let text = label(detail);
+        text.set_line_wrap(true);
+        sheet.body.add(&text);
+        let cancel = sheet.button("Cancel", ResponseType::Cancel, 0);
+        sheet.button(action, ResponseType::Accept, 2);
+        sheet.open_on(Some(&cancel));
+        let accepted = sheet.wait() == ResponseType::Accept;
+        sheet.close();
         accepted
     }
 }
@@ -1083,6 +1141,7 @@ impl Table {
 mod tests {
     use super::*;
     use gtk::Widget;
+    use gtk::glib::translate::IntoGlib;
 
     fn find<T: IsA<Widget> + Clone + 'static>(
         widget: &Widget,
@@ -1107,43 +1166,77 @@ mod tests {
         .unwrap()
     }
 
-    fn respond(title: &'static str, fill: impl FnOnce(&gtk::Dialog) + 'static) {
-        respond_with(title, ResponseType::Accept, fill);
+    /// The form or message currently open inside the window.
+    fn sheet(window: &gtk::ApplicationWindow) -> Widget {
+        window
+            .child()
+            .unwrap()
+            .downcast::<gtk::Overlay>()
+            .unwrap()
+            .children()
+            .into_iter()
+            .rev()
+            .find(|child| child.is::<gtk::EventBox>())
+            .expect("Open sheet")
+    }
+
+    fn press(sheet: &Widget, response: ResponseType) {
+        let name = format!("response:{}", response.into_glib());
+        find(sheet, &|button: &gtk::Button| {
+            button.widget_name().as_str() == name
+        })
+        .expect("Sheet button")
+        .clicked();
+    }
+
+    fn respond(
+        window: &gtk::ApplicationWindow,
+        title: &'static str,
+        fill: impl FnOnce(&Widget) + 'static,
+    ) {
+        respond_with(window, title, ResponseType::Accept, fill);
     }
 
     fn respond_with(
+        window: &gtk::ApplicationWindow,
         title: &'static str,
         response: ResponseType,
-        fill: impl FnOnce(&gtk::Dialog) + 'static,
+        fill: impl FnOnce(&Widget) + 'static,
     ) {
+        let window = window.clone();
         glib::idle_add_local_once(move || {
-            let dialog = gtk::Window::list_toplevels()
-                .into_iter()
-                .filter_map(|window| window.downcast::<gtk::Dialog>().ok())
-                .find(|dialog| dialog.is_visible() && dialog.title().as_deref() == Some(title))
-                .expect("Open editor");
-            fill(&dialog);
-            dialog.response(response);
+            let sheet = sheet(&window);
+            assert!(
+                find(&sheet, &|heading: &gtk::Label| heading.text() == title).is_some(),
+                "Open {title}"
+            );
+            fill(&sheet);
+            press(&sheet, response);
         });
     }
 
-    fn set_entry(dialog: &gtk::Dialog, placeholder: &str, value: &str) {
-        find(dialog.upcast_ref(), &|entry: &gtk::Entry| {
+    fn set_entry(sheet: &Widget, placeholder: &str, value: &str) {
+        find(sheet, &|entry: &gtk::Entry| {
             entry.placeholder_text().as_deref().unwrap_or_default() == placeholder
         })
         .unwrap()
         .set_text(value);
     }
 
-    fn respond_to_confirmation(title: &'static str, response: ResponseType) {
+    fn respond_to_confirmation(
+        window: &gtk::ApplicationWindow,
+        title: &'static str,
+        response: ResponseType,
+    ) {
+        let window = window.clone();
         glib::idle_add_local_once(move || {
-            let dialog = gtk::Window::list_toplevels()
-                .into_iter()
-                .filter_map(|window| window.downcast::<gtk::MessageDialog>().ok())
-                .find(|dialog| dialog.is_visible() && dialog.text().as_deref() == Some(title))
-                .expect("Open confirmation");
-            assert!(appearance::is_dark(&dialog.transient_for().unwrap()));
-            dialog.response(response);
+            let sheet = sheet(&window);
+            assert!(
+                find(&sheet, &|heading: &gtk::Label| heading.text() == title).is_some(),
+                "Open {title}"
+            );
+            assert!(appearance::is_dark(&sheet));
+            press(&sheet, response);
         });
     }
 
@@ -1165,6 +1258,7 @@ mod tests {
             db,
             Snapshot::default(),
             theme_path.clone(),
+            false,
         );
         window.show_all();
         let root = window.upcast_ref::<Widget>();
@@ -1193,9 +1287,8 @@ mod tests {
                 .is_gtk_application_prefer_dark_theme()
         );
 
-        respond("New build", |dialog| {
-            let parent = dialog.transient_for().unwrap();
-            assert!(appearance::is_dark(&parent.child().unwrap()));
+        respond(&window, "New build", |dialog| {
+            assert!(appearance::is_dark(dialog));
             set_entry(dialog, "", "Field watch");
         });
         button(root, "New build").clicked();
@@ -1211,7 +1304,7 @@ mod tests {
         button(root, "Add part").clicked();
         assert_eq!(store::load(&read).unwrap().parts[0].paid, Some(4525));
 
-        respond("Edit build costs", |dialog| {
+        respond(&window, "Edit build costs", |dialog| {
             set_entry(dialog, "0.00", "3.15")
         });
         button(root, "Edit costs").clicked();
@@ -1221,16 +1314,16 @@ mod tests {
         );
 
         button(root, "Inventory").clicked();
-        respond("Add a part", |dialog| {
+        respond(&window, "Add a part", |dialog| {
             set_entry(dialog, "e.g. 38 mm case", "Spare dial");
             set_entry(dialog, "Before shipping and tax", "12.15");
             set_entry(dialog, "https://…", "https://example.com/dial");
         });
         button(root, "Add with details").clicked();
-        respond("Price history", |dialog| {
+        let reopen = window.clone();
+        respond(&window, "Price history", move |dialog| {
             set_entry(dialog, "0.00", "11.50");
-            let dialog = dialog.clone();
-            glib::idle_add_local_once(move || dialog.response(ResponseType::Cancel));
+            glib::idle_add_local_once(move || press(&sheet(&reopen), ResponseType::Cancel));
         });
         button(root, "Price history").clicked();
         let spare = store::load(&read)
@@ -1243,7 +1336,7 @@ mod tests {
             store::listing_prices(&read, spare.id).unwrap()[0].price,
             1150
         );
-        respond("Assign to build", move |dialog| {
+        respond(&window, "Assign to build", move |dialog| {
             find(dialog.upcast_ref(), &|_: &gtk::ComboBoxText| true)
                 .unwrap()
                 .set_active_id(Some(&build_id.to_string()));
@@ -1258,7 +1351,7 @@ mod tests {
         );
 
         button(root, "Receipts").clicked();
-        respond("Record receipt", |dialog| {
+        respond(&window, "Record receipt", |dialog| {
             set_entry(dialog, "e.g. AliExpress order 123", "Supplier order");
             for name in ["Case", "Spare dial"] {
                 find(dialog.upcast_ref(), &|item: &gtk::CheckButton| {
@@ -1281,7 +1374,7 @@ mod tests {
             menu.label().as_deref() == Some("Build actions")
         })
         .unwrap();
-        respond("Duplicate as plan", |_| {});
+        respond(&window, "Duplicate as plan", |_| {});
         button(actions.popover().unwrap().upcast_ref(), "Duplicate as plan").clicked();
         let cloned = store::load(&read).unwrap();
         assert_eq!(cloned.builds[0].name, "Field watch copy");
@@ -1298,7 +1391,7 @@ mod tests {
             menu.label().as_deref() == Some("Build actions")
         })
         .unwrap();
-        respond_to_confirmation("Delete build?", ResponseType::Accept);
+        respond_to_confirmation(&window, "Delete build?", ResponseType::Accept);
         button(actions.popover().unwrap().upcast_ref(), "Delete build").clicked();
         assert!(store::load(&read).unwrap().builds[0].deleted_at.is_some());
         button(root, "Trash").clicked();
@@ -1312,10 +1405,10 @@ mod tests {
             menu.label().as_deref() == Some("Build actions")
         })
         .unwrap();
-        respond_to_confirmation("Delete build?", ResponseType::Accept);
+        respond_to_confirmation(&window, "Delete build?", ResponseType::Accept);
         button(actions.popover().unwrap().upcast_ref(), "Delete build").clicked();
         button(root, "Trash").clicked();
-        respond_to_confirmation("Permanently delete build?", ResponseType::Cancel);
+        respond_to_confirmation(&window, "Permanently delete build?", ResponseType::Cancel);
         button(root, "×").clicked();
         assert!(
             store::load(&read)
@@ -1324,15 +1417,16 @@ mod tests {
                 .iter()
                 .any(|build| build.id == copy_id)
         );
-        respond_to_confirmation("Permanently delete build?", ResponseType::Accept);
+        respond_to_confirmation(&window, "Permanently delete build?", ResponseType::Accept);
         button(root, "×").clicked();
         let after = store::load(&read).unwrap();
         assert!(after.builds.iter().all(|build| build.id != copy_id));
         assert_eq!(after.receipts[0].charged, 5740);
 
         button(root, "Receipts").clicked();
-        respond_with("Edit receipt", ResponseType::Reject, |_| {
-            respond_to_confirmation("Remove receipt?", ResponseType::Accept);
+        respond_with(&window, "Edit receipt", ResponseType::Reject, {
+            let window = window.clone();
+            move |_| respond_to_confirmation(&window, "Remove receipt?", ResponseType::Accept)
         });
         button(root, "Supplier order").clicked();
         button(root, "Trash").clicked();
@@ -1347,8 +1441,9 @@ mod tests {
         .unwrap()
         .set_text("Spare spring");
         button(root, "Add part").clicked();
-        respond_with("Edit part", ResponseType::Reject, |_| {
-            respond_to_confirmation("Remove part?", ResponseType::Accept);
+        respond_with(&window, "Edit part", ResponseType::Reject, {
+            let window = window.clone();
+            move |_| respond_to_confirmation(&window, "Remove part?", ResponseType::Accept)
         });
         button(root, "Edit").clicked();
         button(root, "Trash").clicked();
@@ -1390,7 +1485,7 @@ mod tests {
                 .iter()
                 .any(|part| { part.build_id.is_none() && part.name == "Spare crown" })
         );
-        respond("Record receipt", |dialog| {
+        respond(&window, "Record receipt", |dialog| {
             set_entry(dialog, "e.g. AliExpress order 123", "Inventory order");
             find(dialog.upcast_ref(), &|_: &gtk::SearchEntry| true)
                 .unwrap()

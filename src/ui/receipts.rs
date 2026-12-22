@@ -402,12 +402,8 @@ impl Workbench {
         draft.show_split(self, &saved_shares);
         draft.connect(self);
         draft.refresh_preview(self);
-        let dialog = editor.dialog.downgrade();
-        review.connect_clicked(move |_| {
-            if let Some(dialog) = dialog.upgrade() {
-                dialog.response(ResponseType::Other(1));
-            }
-        });
+        let respond = editor.responder();
+        review.connect_clicked(move |_| respond(ResponseType::Other(1)));
 
         if let Some(message) = editor.run(|response| match response {
             ResponseType::Reject => {

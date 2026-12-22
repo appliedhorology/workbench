@@ -4,6 +4,7 @@ mod models;
 mod recovery;
 mod store;
 mod ui;
+mod update;
 
 use gtk::{gio, prelude::*};
 use rusqlite::Connection;
@@ -25,6 +26,7 @@ fn main() {
                 gtk::ButtonsType::Close,
                 &format!("Workbench could not start.\n\n{error}"),
             );
+            ui::chrome(&dialog);
             dialog.run();
             dialog.close();
             app.quit();
@@ -57,7 +59,7 @@ fn start(app: &gtk::Application) -> Result<()> {
         .join("applied-horology")
         .join("workbench")
         .join("theme");
-    ui::mount(&window, directory, db, state, theme_path);
+    ui::mount(&window, directory, db, state, theme_path, true);
     window.show_all();
     Ok(())
 }
@@ -67,19 +69,16 @@ fn backup(
     directory: &std::path::Path,
     window: &gtk::ApplicationWindow,
 ) -> Result<bool> {
-    let chooser = gtk::FileChooserNative::new(
-        Some("Export Workbench backup"),
-        Some(window),
+    let Some(path) = pick(
+        window,
+        "Export Workbench backup",
         gtk::FileChooserAction::Save,
-        Some("Save backup"),
-        Some("Cancel"),
-    );
-    chooser.set_current_name("workbench-backup.sqlite3");
-    chooser.set_do_overwrite_confirmation(true);
-    if chooser.run() != gtk::ResponseType::Accept {
+        "Save backup",
+        Some("workbench-backup.sqlite3"),
+    )?
+    else {
         return Ok(false);
-    }
-    let path = chooser.filename().ok_or("Choose a local backup file.")?;
+    };
     let path = backup_path(path)?;
     if path.starts_with(directory.canonicalize()?) {
         return Err("Choose a backup location outside the Workbench data folder.".into());
@@ -92,42 +91,76 @@ fn restore(
     db: &mut Connection,
     directory: &std::path::Path,
     window: &gtk::ApplicationWindow,
+    confirm: &dyn Fn() -> bool,
 ) -> Result<Option<PathBuf>> {
-    let chooser = gtk::FileChooserNative::new(
-        Some("Choose a Workbench backup"),
-        Some(window),
+    let Some(path) = pick(
+        window,
+        "Choose a Workbench backup",
         gtk::FileChooserAction::Open,
-        Some("Verify backup"),
-        Some("Cancel"),
-    );
-    if chooser.run() != gtk::ResponseType::Accept {
+        "Verify backup",
+        None,
+    )?
+    else {
         return Ok(None);
-    }
-    let path = chooser.filename().ok_or("Choose a local backup file.")?;
+    };
     let verified = recovery::VerifiedBackup::open(&path, directory)?;
-    let dialog = gtk::MessageDialog::new(
-        Some(window),
-        gtk::DialogFlags::MODAL,
-        gtk::MessageType::Question,
-        gtk::ButtonsType::None,
-        "Restore this verified backup?",
-    );
-    gtk::prelude::MessageDialogExt::set_secondary_text(
-        &dialog,
-        Some(
-            "This will replace your current Workbench records. Workbench will save a recovery copy first.",
-        ),
-    );
-    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-    dialog.add_button("Restore backup", gtk::ResponseType::Accept);
-    dialog.set_default_response(gtk::ResponseType::Cancel);
-    let response = dialog.run();
-    dialog.hide();
-    dialog.close();
-    if response != gtk::ResponseType::Accept {
+    if !confirm() {
         return Ok(None);
     }
     Ok(Some(verified.restore(db, directory)?))
+}
+
+/// Linux uses GTK's own file picker so it matches the app instead of the
+/// desktop's. Windows keeps the native one.
+fn pick(
+    window: &gtk::ApplicationWindow,
+    title: &str,
+    action: gtk::FileChooserAction,
+    accept: &str,
+    name: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    #[cfg(target_os = "linux")]
+    let (accepted, path) = {
+        let chooser = gtk::FileChooserDialog::with_buttons(
+            Some(title),
+            Some(window),
+            action,
+            &[
+                ("Cancel", gtk::ResponseType::Cancel),
+                (accept, gtk::ResponseType::Accept),
+            ],
+        );
+        ui::chrome(&chooser);
+        if let Some(name) = name {
+            chooser.set_current_name(name);
+        }
+        chooser.set_do_overwrite_confirmation(true);
+        let accepted = chooser.run() == gtk::ResponseType::Accept;
+        let path = chooser.filename();
+        chooser.hide();
+        chooser.close();
+        (accepted, path)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (accepted, path) = {
+        let chooser = gtk::FileChooserNative::new(
+            Some(title),
+            Some(window),
+            action,
+            Some(accept),
+            Some("Cancel"),
+        );
+        if let Some(name) = name {
+            chooser.set_current_name(name);
+        }
+        chooser.set_do_overwrite_confirmation(true);
+        let accepted = chooser.run() == gtk::ResponseType::Accept;
+        (accepted, chooser.filename())
+    };
+    if !accepted {
+        return Ok(None);
+    }
+    Ok(Some(path.ok_or("Choose a local backup file.")?))
 }
 
 fn backup_path(path: PathBuf) -> Result<PathBuf> {

@@ -6,12 +6,6 @@ your computer.
 
 ## Install
 
-[Workbench for Windows (.exe)](https://appliedhorology.com/downloads/Workbench-1.0.0-setup.exe)
-
-[Workbench for Linux (.AppImage)](https://appliedhorology.com/downloads/Workbench-1.0.0-x86_64.AppImage)
-
-Or
-
 Download the installer from the
 [latest release](https://github.com/appliedhorology/workbench/releases/latest).
 
@@ -71,3 +65,11 @@ installers and attaches them to a draft release.
 ## License
 
 [MIT](LICENSE). Contact: hello [at] appliedhorology.com
+
+## Updates
+
+When Workbench opens it asks GitHub once whether a newer release exists. If one
+does, a bar at the top says so. On Windows, **Update now** downloads the
+installer and runs it. On Linux, **Download** opens the releases page. Nothing
+from your records is sent. Turn the check off with **Check for updates** in the
+sidebar.

@@ -4,6 +4,7 @@ set -eu
 
 cd "$(dirname -- "$0")/.."
 version=$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)
+version=${version%.0}   # 1.1.0 in Cargo.toml is released as 1.1
 prefix=/ucrt64
 root=target/windows
 

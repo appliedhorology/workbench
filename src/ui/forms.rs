@@ -1,62 +1,213 @@
 use super::*;
 use crate::models::decimal;
+use gtk::glib::translate::IntoGlib;
+
+/// A panel that opens inside the main window, over a dimmed backdrop, instead
+/// of a separate window. `wait` blocks (running a nested loop) until a button
+/// or Escape answers it, so callers read like they did with dialogs.
+pub(super) struct Sheet {
+    overlay: gtk::Overlay,
+    shell: gtk::Box,
+    window: gtk::ApplicationWindow,
+    scrim: gtk::EventBox,
+    scroller: gtk::ScrolledWindow,
+    pub body: gtk::Box,
+    buttons: gtk::Box,
+    response: Rc<Cell<Option<ResponseType>>>,
+    main_loop: glib::MainLoop,
+    default: RefCell<Option<gtk::Button>>,
+}
+
+impl Sheet {
+    pub fn new(ui: &Workbench, title: &str, width: i32) -> Self {
+        let scrim = gtk::EventBox::new();
+        appearance::scrim(&scrim);
+        let sheet = vertical(0);
+        sheet.set_halign(Align::Center);
+        sheet.set_valign(Align::Center);
+        sheet.set_size_request(width, -1);
+        margins(&sheet, 14);
+        appearance::sheet(&sheet);
+        let head = heading(title, 15);
+        head.set_margin_top(18);
+        head.set_margin_start(24);
+        head.set_margin_end(24);
+        head.set_margin_bottom(4);
+        sheet.add(&head);
+        let body = vertical(9);
+        margins(&body, 24);
+        body.set_margin_top(10);
+        body.set_margin_bottom(14);
+        let scroller = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+        scroller.set_policy(PolicyType::Never, PolicyType::Automatic);
+        scroller.set_propagate_natural_height(true);
+        scroller.set_shadow_type(gtk::ShadowType::None);
+        scroller.set_overlay_scrolling(false);
+        scroller.add(&body);
+        sheet.pack_start(&scroller, true, true, 0);
+        let buttons = horizontal(8);
+        buttons.set_margin_start(24);
+        buttons.set_margin_end(24);
+        buttons.set_margin_bottom(16);
+        buttons.set_margin_top(2);
+        sheet.pack_end(&buttons, false, false, 0);
+        scrim.add(&sheet);
+        let response = Rc::new(Cell::new(None));
+        let main_loop = glib::MainLoop::new(None, false);
+        {
+            let response = response.clone();
+            let main_loop = main_loop.clone();
+            scrim.connect_key_press_event(move |_, key| {
+                if key.keyval() == gtk::gdk::keys::constants::Escape {
+                    response.set(Some(ResponseType::Cancel));
+                    main_loop.quit();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        Self {
+            overlay: ui.overlay.clone(),
+            shell: ui.shell.clone(),
+            window: ui.window(),
+            scrim,
+            scroller,
+            body,
+            buttons,
+            response,
+            main_loop,
+            default: RefCell::new(None),
+        }
+    }
+
+    /// Adds a button. `kind` 0 is plain, 1 is the main action, 2 is destructive.
+    pub fn button(&self, text: &str, response: ResponseType, kind: u8) -> gtk::Button {
+        let button = gtk::Button::with_label(text);
+        match kind {
+            1 => {
+                appearance::primary(&button);
+                button.set_can_default(true);
+                *self.default.borrow_mut() = Some(button.clone());
+                self.buttons.pack_end(&button, false, false, 0);
+            }
+            2 => {
+                button.set_relief(gtk::ReliefStyle::None);
+                appearance::destructive_text(&button);
+                self.buttons.pack_start(&button, false, false, 0);
+            }
+            _ => {
+                button.set_relief(gtk::ReliefStyle::None);
+                self.buttons.pack_end(&button, false, false, 0);
+            }
+        }
+        button.set_widget_name(&format!("response:{}", response.into_glib()));
+        let responder = self.responder();
+        button.connect_clicked(move |_| responder(response));
+        button
+    }
+
+    pub fn responder(&self) -> impl Fn(ResponseType) + 'static {
+        let response = self.response.clone();
+        let main_loop = self.main_loop.clone();
+        move |answer| {
+            response.set(Some(answer));
+            main_loop.quit();
+        }
+    }
+
+    fn first_entry(widget: &gtk::Widget) -> Option<gtk::Entry> {
+        if let Some(entry) = widget.downcast_ref::<gtk::Entry>()
+            && gtk::prelude::WidgetExt::is_visible(entry)
+            && !entry.is::<gtk::SearchEntry>()
+        {
+            return Some(entry.clone());
+        }
+        widget
+            .downcast_ref::<gtk::Container>()?
+            .children()
+            .iter()
+            .find_map(Self::first_entry)
+    }
+
+    pub fn open_on(&self, focus: Option<&gtk::Button>) {
+        self.open(focus);
+    }
+
+    fn open(&self, focus: Option<&gtk::Button>) {
+        let room = (self.overlay.allocated_height() - 118).max(220);
+        self.scroller.set_max_content_height(room);
+        self.scrim.show_all();
+        self.overlay.add_overlay(&self.scrim);
+        self.shell.set_sensitive(false);
+        if let Some(button) = self.default.borrow().as_ref() {
+            self.window.set_default(Some(button));
+        }
+        match focus {
+            Some(button) => button.grab_focus(),
+            None => {
+                if let Some(entry) = Self::first_entry(self.body.upcast_ref()) {
+                    entry.grab_focus();
+                } else if let Some(button) = self.default.borrow().as_ref() {
+                    button.grab_focus();
+                }
+            }
+        }
+    }
+
+    pub fn close(&self) {
+        self.shell.set_sensitive(true);
+        self.window.set_default(None::<&gtk::Widget>);
+        self.overlay.remove(&self.scrim);
+    }
+
+    pub fn wait(&self) -> ResponseType {
+        self.response.set(None);
+        let responder = self.responder();
+        let id = self.window.connect_delete_event(move |_, _| {
+            responder(ResponseType::Cancel);
+            glib::Propagation::Proceed
+        });
+        self.main_loop.run();
+        self.window.disconnect(id);
+        self.response.take().unwrap_or(ResponseType::Cancel)
+    }
+}
 
 pub(super) struct Editor {
-    pub dialog: gtk::Dialog,
+    sheet: Sheet,
     pub body: gtk::Box,
     error: gtk::Label,
 }
 
 impl Editor {
     pub fn new(ui: &Workbench, title: &str, submit: &str, width: i32) -> Self {
-        let dialog = gtk::Dialog::with_buttons(
-            Some(title),
-            Some(&ui.window()),
-            gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
-            &[
-                ("Cancel", ResponseType::Cancel),
-                (submit, ResponseType::Accept),
-            ],
-        );
-        dialog.set_default_size(width, -1);
-        dialog.set_default_response(ResponseType::Accept);
-        if let Some(button) = dialog
-            .widget_for_response(ResponseType::Accept)
-            .and_downcast::<gtk::Button>()
-        {
-            appearance::primary(&button);
-        }
-        let body = vertical(12);
-        margins(&body, 16);
+        let sheet = Sheet::new(ui, title, width);
+        sheet.button(submit, ResponseType::Accept, 1);
+        sheet.button("Cancel", ResponseType::Cancel, 0);
+        let body = sheet.body.clone();
         let error = label("");
         error.set_line_wrap(true);
         error.set_selectable(true);
         error.style_context().add_class("error");
         error.set_no_show_all(true);
-        let content = dialog.content_area();
-        content.pack_start(&body, true, true, 0);
-        content.pack_end(&error, false, false, 0);
-        error.set_margin_start(16);
-        error.set_margin_end(16);
-        error.set_margin_bottom(10);
-        Self {
-            dialog,
-            body,
-            error,
-        }
+        sheet.body.pack_end(&error, false, false, 0);
+        Self { sheet, body, error }
     }
 
     pub fn action(&self, text: &str, response: ResponseType, destructive: bool) {
-        let button = self.dialog.add_button(text, response);
-        if destructive {
-            button.style_context().add_class("destructive-action");
-        }
+        self.sheet
+            .button(text, response, if destructive { 2 } else { 0 });
+    }
+
+    /// Lets code inside the form answer it, as a button would.
+    pub fn responder(&self) -> impl Fn(ResponseType) + 'static {
+        self.sheet.responder()
     }
 
     pub fn run<T>(&self, submit: impl Fn(ResponseType) -> Result<Option<T>>) -> Option<T> {
-        self.dialog.show_all();
+        self.sheet.open(None);
         let result = loop {
-            let response = self.dialog.run();
+            let response = self.sheet.wait();
             if matches!(
                 response,
                 ResponseType::Cancel
@@ -76,8 +227,7 @@ impl Editor {
                 }
             }
         };
-        self.dialog.hide();
-        self.dialog.close();
+        self.sheet.close();
         result
     }
 }
@@ -260,12 +410,7 @@ impl Workbench {
             "Save part",
             480,
         );
-        let content = vertical(10);
-        margins(&content, 2);
-        let scroll = scroll(&content);
-        scroll.set_propagate_natural_height(true);
-        scroll.set_max_content_height(570);
-        editor.body.pack_start(&scroll, true, true, 0);
+        let content = editor.body.clone();
 
         let name = field(
             &content,
@@ -319,6 +464,7 @@ impl Workbench {
             advanced.set_expanded(
                 part.is_some_and(|p| !p.slot.is_empty() || !p.selected || p.quantity != 1),
             );
+            options.set_margin_top(10);
             advanced.add(&options);
             content.add(&advanced);
         } else {
