@@ -1340,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "workbench-costing"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "attohttpc",
  "gtk",
