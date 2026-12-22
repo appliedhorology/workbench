@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 tools=${LINUXDEPLOY_DIR:?set LINUXDEPLOY_DIR to the folder holding linuxdeploy and its plugins}
 version=$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)
-version=${version%.0}   # 1.1.0 in Cargo.toml is released as 1.1
+version=${version%.0}   # 1.2.0 in Cargo.toml is released as 1.2
 desktop=com.appliedhorology.WorkbenchBuilds
 appdir=$PWD/target/appimage/Workbench.AppDir
 

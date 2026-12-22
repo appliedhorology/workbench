@@ -4,7 +4,7 @@ set -eu
 project=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$project"
 version=$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)
-version=${version%.0}   # 1.1.0 in Cargo.toml is released as 1.1
+version=${version%.0}   # 1.2.0 in Cargo.toml is released as 1.2
 architecture=$(dpkg --print-architecture)
 package=applied-horology-workbench
 output="$project/target/packages/${package}_${version}_${architecture}.deb"
