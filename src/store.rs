@@ -219,7 +219,7 @@ pub fn purge_expired_trash(db: &mut Connection) -> Result<usize> {
     let mut count = 0;
     for table in ["receipts", "parts"] {
         count += tx.execute(
-            &format!("DELETE FROM {table} WHERE unixepoch(deleted_at, ?1)<=unixepoch('now')"),
+            &format!("DELETE FROM {table} WHERE CAST(strftime('%s', deleted_at, ?1) AS INTEGER)<=CAST(strftime('%s', 'now') AS INTEGER)"),
             [TRASH_RETENTION],
         )?;
     }
@@ -238,7 +238,7 @@ fn purge_builds(db: &Connection, build_id: Option<i64>) -> Result<usize> {
         "UPDATE builds SET purged=1, name='Deleted build', total_paid=NULL,
              extra_shipping=NULL, extra_tax=NULL
          WHERE purged=0 AND deleted_at IS NOT NULL
-           AND CASE WHEN ?1 IS NULL THEN unixepoch(deleted_at, ?2)<=unixepoch('now')
+           AND CASE WHEN ?1 IS NULL THEN CAST(strftime('%s', deleted_at, ?2) AS INTEGER)<=CAST(strftime('%s', 'now') AS INTEGER)
                     ELSE id=?1 END",
         params![build_id, TRASH_RETENTION],
     )?;
@@ -295,7 +295,7 @@ fn restore_part(db: &mut Connection, id: i64) -> Result<Value> {
                     AND other.selected AND other.deleted_at IS NULL
                 )
          FROM parts p LEFT JOIN builds b ON b.id=p.build_id
-         WHERE p.id=?1 AND unixepoch(p.deleted_at, ?2)>unixepoch('now')",
+         WHERE p.id=?1 AND CAST(strftime('%s', p.deleted_at, ?2) AS INTEGER)>CAST(strftime('%s', 'now') AS INTEGER)",
             params![id, TRASH_RETENTION],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -345,7 +345,7 @@ fn trash_receipt(db: &mut Connection, id: i64) -> Result<Value> {
 fn restore_receipt(db: &mut Connection, id: i64) -> Result<Value> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.execute(
-        "UPDATE receipts SET deleted_at=NULL WHERE id=?1 AND unixepoch(deleted_at, ?2)>unixepoch('now')",
+        "UPDATE receipts SET deleted_at=NULL WHERE id=?1 AND CAST(strftime('%s', deleted_at, ?2) AS INTEGER)>CAST(strftime('%s', 'now') AS INTEGER)",
         params![id, TRASH_RETENTION],
     )? != 1
     {
@@ -657,7 +657,7 @@ pub fn execute(db: &mut Connection, command: Command) -> Result<Value> {
         Command::RestoreBuild { id } => {
             if db.execute(
                 "UPDATE builds SET deleted_at=NULL WHERE id=?1 AND purged=0
-                 AND unixepoch(deleted_at, ?2)>unixepoch('now')",
+                 AND CAST(strftime('%s', deleted_at, ?2) AS INTEGER)>CAST(strftime('%s', 'now') AS INTEGER)",
                 params![id, TRASH_RETENTION],
             )? != 1
             {
@@ -1190,7 +1190,7 @@ pub fn load(db: &Connection) -> Result<Snapshot> {
     let builds: Vec<Build> = db
         .prepare(
             "SELECT id,name,total_paid,extra_shipping,extra_tax,deleted_at,
-                CASE WHEN purged=0 THEN unixepoch(deleted_at, ?1) END
+                CASE WHEN purged=0 THEN CAST(strftime('%s', deleted_at, ?1) AS INTEGER) END
          FROM builds ORDER BY id DESC",
         )?
         .query_map([TRASH_RETENTION], |r| {
@@ -1217,9 +1217,9 @@ pub fn load(db: &Connection) -> Result<Snapshot> {
         })
         .collect::<Vec<_>>();
     trash.extend(db.prepare(
-        "SELECT 0,id,name,unixepoch(deleted_at, ?1) FROM parts WHERE deleted_at IS NOT NULL
+        "SELECT 0,id,name,CAST(strftime('%s', deleted_at, ?1) AS INTEGER) FROM parts WHERE deleted_at IS NOT NULL
          UNION ALL
-         SELECT 1,id,reference,unixepoch(deleted_at, ?1) FROM receipts WHERE deleted_at IS NOT NULL",
+         SELECT 1,id,reference,CAST(strftime('%s', deleted_at, ?1) AS INTEGER) FROM receipts WHERE deleted_at IS NOT NULL",
     )?.query_map([TRASH_RETENTION], |row| Ok(TrashItem {
         kind: if row.get::<_, i64>(0)? == 0 { TrashKind::Part } else { TrashKind::Receipt },
         id: row.get(1)?, name: row.get(2)?, auto_delete_at: row.get(3)?,
